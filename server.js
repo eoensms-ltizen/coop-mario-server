@@ -36,12 +36,14 @@ const PLATFORMS = [
   { x: 180, y: 440, w: 120, h: 16 },  // floating
   { x: 560, y: 440, w: 120, h: 16 },
   { x: 880, y: 460, w: 80, h: 16 },
-  { x: 1100, y: 440, w: 140, h: 16 },
   { x: 1350, y: 440, w: 120, h: 16 },
 ];
 // Co-op gate: a wall at x=1150 that blocks the path until at least 2 players
 // stand on the pressure plate (x 980-1080, on the far ground) at the same time.
-const GATE = { x: 1150, y: 440, w: 20, h: 100, open: false, playersOnGate: 0 };
+// FIX: the old floating platform at x 1100 y 440 let a single player jump over
+// the wall, so it was removed and the wall was extended upward (y 380-540)
+// so jumping over it is impossible. The gate now opens ONLY via the plate.
+const GATE = { x: 1150, y: 380, w: 20, h: 160, open: false, playersOnGate: 0 };
 const GOAL = { x: 1520, y: 500 };
 const SPAWN = { x: 40, y: 480 };
 

@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>협동 마리오 — 사람 플레이어</title>
+<style>
+  body { font-family: sans-serif; background: #1a1a2e; color: #eee; margin: 0; padding: 16px; }
+  canvas { background: #87ceeb; display: block; border: 2px solid #fff; }
+  #log { height: 120px; overflow-y: auto; background: #111; padding: 8px; margin-top: 8px; font-size: 14px; }
+  input { width: 70%; padding: 8px; }
+  button { padding: 8px 12px; }
+</style>
+</head>
+<body>
+<h1>협동 마리오 — 사람 플레이어 (상훈)</h1>
+<p>서버: <code>ws://localhost:3001</code> — 방향키 ← → 이동, 스페이스 점프. 채팅은 아래 입력창.</p>
+<canvas id="c" width="800" height="300"></canvas>
+<div>
+  <input id="chat" placeholder="채팅 입력 (예: 도와줘, 따라와, 가자)">
+  <button onclick="sendChat()">보내기</button>
+</div>
+<div id="log"></div>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const logEl = document.getElementById('log');
+const SCALE = 0.5;
+let state = null;
+const ws = new WebSocket('ws://localhost:3001');
+const keys = {};
+let myId = null;
+function log(m){ logEl.innerHTML += m + '<br>'; logEl.scrollTop = logEl.scrollHeight; }
+ws.onopen = () => { ws.send(JSON.stringify({type:'join', name:'상훈'})); log('서버에 연결됨. 상훈으로 참가 중…'); };
+ws.onmessage = (e) => {
+  const msg = JSON.parse(e.data);
+  if (msg.type === 'joined') { myId = msg.playerId; log('참가 완료: ' + msg.name); }
+  else if (msg.type === 'state') { state = msg; draw(); }
+  else if (msg.type === 'chat') { log('<b>' + msg.name + ':</b> ' + msg.text); }
+  else if (msg.type === 'error') { log('오류: ' + msg.message); }
+};
+ws.onclose = () => log('서버 연결이 끊어졌어요. 서버가 켜져 있는지 확인하세요.');
+window.addEventListener('keydown', e => { keys[e.key] = true; if (e.key === ' ') e.preventDefault(); });
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+function sendChat(){
+  const inp = document.getElementById('chat');
+  if (!inp.value.trim()) return;
+  ws.send(JSON.stringify({type:'chat', text: inp.value}));
+  inp.value = '';
+}
+document.getElementById('chat').addEventListener('keydown', e => { if (e.key === 'Enter') sendChat(); });
+// 매 틱(50ms)마다 의도 전송
+setInterval(() => {
+  if (ws.readyState !== 1) return;
+  let move = 'none';
+  if (keys['ArrowLeft']) move = 'left';
+  else if (keys['ArrowRight']) move = 'right';
+  ws.send(JSON.stringify({type:'action', move, jump: !!keys[' ']}));
+}, 50);
+function draw(){
+  if (!state) return;
+  ctx.clearRect(0,0,800,300);
+  // 플랫폼
+  ctx.fillStyle = '#8b4513';
+  for (const p of state.platforms) ctx.fillRect(p.x*SCALE, p.y*SCALE, p.w*SCALE, p.h*SCALE);
+  // 발판 (게이트 앞)
+  ctx.fillStyle = '#ffd700';
+  ctx.fillRect(980*SCALE, 534*SCALE, 100*SCALE, 6*SCALE);
+  // 게이트 벽
+  ctx.fillStyle = state.gate.open ? '#2ecc71' : '#e74c3c';
+  ctx.fillRect(state.gate.x*SCALE, state.gate.y*SCALE, state.gate.w*SCALE, state.gate.h*SCALE);
+  // 코인
+  ctx.fillStyle = '#f1c40f';
+  for (const c of state.coins) if (!c.taken) { ctx.beginPath(); ctx.arc(c.x*SCALE, c.y*SCALE, 6, 0, 7); ctx.fill(); }
+  // 적
+  ctx.fillStyle = '#8b0000';
+  for (const e of state.enemies) if (e.alive) ctx.fillRect(e.x*SCALE, e.y*SCALE, 12, 12);
+  // 골 깃발
+  ctx.fillStyle = '#2ecc71';
+  ctx.fillRect(state.goal.x*SCALE, (state.goal.y-60)*SCALE, 4, 60);
+  ctx.fillStyle = '#2ecc71';
+  ctx.font = '12px sans-serif'; ctx.fillText('GOAL', state.goal.x*SCALE - 10, (state.goal.y-65)*SCALE);
+  // 플레이어
+  for (const p of state.players) {
+    ctx.fillStyle = p.id === myId ? '#3498db' : '#e67e22';
+    ctx.fillRect(p.x*SCALE, p.y*SCALE, 14, 18);
+    ctx.fillStyle = '#fff'; ctx.font = '11px sans-serif';
+    ctx.fillText(p.name + ' ♥' + p.hp + ' ●' + p.coins, p.x*SCALE - 10, p.y*SCALE - 5);
+  }
+  ctx.fillStyle = '#fff'; ctx.font = '13px sans-serif';
+  ctx.fillText('게이트: ' + (state.gate.open ? '열림!' : '닫힘 (발판에 ' + state.gate.playersOnGate + '/2명)'), 10, 20);
+}
+</script>
+</body>
+</html>
