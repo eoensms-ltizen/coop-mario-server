@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Authoritative local game server for AI co-op Mario. Real AI agents join over WebSocket and play from structured JSON state only — no pixels.","engines":{"node":">=18"},"main":"server.js","name":"coop-mario-server","scripts":{"start":"node server.js","test":"node test_client.js"},"type":"commonjs","version":"0.1.0"}
