@@ -63,8 +63,12 @@ const MAX_SPEED = 13.0;     // was 6.5 — doubled
 const ACCEL_GROUND = 2.2;   // acceleration on the ground (was 0.9; a bit
   // over 2x so the first step bites immediately)
 const ACCEL_AIR = 1.1;      // air control (weaker than ground)
-const FRICTION_GROUND = 0.65; // no input on ground: vx *= this per tick
-  // (stronger than 0.72, so stopping from 13 px/tick stays snappy)
+const DECEL_GROUND = 5.0;   // no input on the ground: fixed deceleration
+  // toward 0, px/tick^2 (Mario-like stop). The old multiplicative
+  // friction (vx *= 0.65) took ~11 ticks (550 ms) and ~35 px of slide
+  // to stop from 13 px/tick — that long, slippery slide is what felt
+  // dull. A fixed 5/tick stops from full speed in 3 ticks (~150 ms)
+  // and ~24 px of slide, while low speeds stop in a single tick.
 const FRICTION_AIR = 0.90;  // no input in air: keep most momentum
 const COYOTE_TICKS = 2;     // ~100 ms grace after walking off an edge
 const BUFFER_TICKS = 3;     // ~150 ms jump input buffer before landing
@@ -105,6 +109,14 @@ const ENEMY_SPOTS = [
   { id: 'goomba2', x: 1050, minX: 1000, maxX: 1140 },
   { id: 'goomba3', x: 1400, minX: 1250, maxX: 1550 },
 ];
+// GOOMBA HITBOX = DRAWN BODY (sync fix): the client draws a goomba 40px
+// wide (body ellipse rx 20, centred at e.x+12) and 34px tall (top e.y-4,
+// feet bottom e.y+30) — but the server collided on a 24x24 box, so the
+// player got hurt by "empty air" 8px outside the visible body and could
+// walk through the visible head/feet. The hitbox below IS the drawn body:
+// x: e.x-8 .. e.x+32, y: e.y-4 .. e.y+30. Spawn y is 540-30=510 so the
+// drawn feet (bottom e.y+30) sit exactly on the ground top (540).
+const ENEMY_W = 40, ENEMY_H = 34, ENEMY_OX = -8, ENEMY_OY = -4;
 
 // ---------------------------------------------------------------- state ---
 let tick = 0;
@@ -121,7 +133,7 @@ function resetRound() {
   // New round: the camera goes back to the start (the only time it moves left).
   camera = { left: 0, center: CAM_W / 2 };
   coins = COIN_SPOTS.map((c) => ({ ...c, taken: false }));
-  enemies = ENEMY_SPOTS.map((e) => ({ id: e.id, x: e.x, y: 540 - 24, vx: -1, minX: e.minX, maxX: e.maxX, alive: true, respawnAt: 0 }));
+  enemies = ENEMY_SPOTS.map((e) => ({ id: e.id, x: e.x, y: 540 - 30, vx: -1, minX: e.minX, maxX: e.maxX, alive: true, respawnAt: 0 }));
   GATE.open = false;
   GATE.playersOnGate = 0;
   winners = [];
@@ -132,7 +144,7 @@ function resetRound() {
     p.vx = 0; p.vy = 0; p.hp = 3; p.coins = 0;
     p.onGround = false; p.invulnUntil = 0; p.pending = { move: 'none', jump: false };
     p.coyoteUntil = -1; p.jumpBufferUntil = -1; p.justLanded = false;
-    p.prevJump = false; p.squash = 0; p.supportId = null; p.facing = 1;
+    p.prevJump = false; p.jumpQueued = false; p.squash = 0; p.supportId = null; p.facing = 1;
     p.prevX = p.x; p.prevY = p.y; p.dx = 0; p.jumpTick = -100;
   }
   updateCamera();
@@ -181,16 +193,37 @@ function stepPlayer(p) {
   // Frozen unless the round is playing AND this player is ready.
   if (phase !== 'playing' || !p.ready) {
     p.pending = { move: 'none', jump: false };
+    p.jumpQueued = false; p.jumpBufferUntil = -1;
     return;
   }
+  // HELD INPUT (input-lag fix): the client now sends its CURRENT intent
+  // on every key change and every animation frame, and the server HOLDS
+  // the last received action until a new one arrives. The old code reset
+  // pending to 'none' every tick, so whenever the client's 50 ms send
+  // loop and the server's 50 ms tick loop drifted apart, a tick got NO
+  // input at all — only friction — and the character stuttered. Holding
+  // the last action makes input continuous. (Jump taps shorter than one
+  // tick are a separate problem: the press AND the release can both land
+  // between two ticks, so the held level never shows jump=true — that
+  // is what the jumpQueued latch in the message handler is for.)
   const act = p.pending;
-  p.pending = { move: 'none', jump: false }; // each action is used for one tick only
 
-  // --- jump input: edge detection + buffer ---
+  // --- jump input: edge detection + buffer + tap latch ---
+  // jumpHeld is the physical button level. jumpQueued is a latch set at
+  // MESSAGE-RECEIPT time when a jump=true arrives whose previous message
+  // was jump=false: a tap shorter than one 50 ms tick would otherwise
+  // never be seen at all — both the press and the release land between
+  // two ticks and the server only ever stores the final jump=false.
+  // The latch (via the buffer below) makes any tap count as a press.
   const jumpHeld = act.jump === true;
   const edge = jumpHeld && !p.prevJump;
+  const queued = p.jumpQueued;
+  p.jumpQueued = false;
   p.prevJump = jumpHeld;
-  if (edge) p.jumpBufferUntil = tick + BUFFER_TICKS;
+  if (edge || queued) p.jumpBufferUntil = tick + BUFFER_TICKS;
+  // Buffered intent: holding the button, OR a press (held or latched tap)
+  // within the last ~150 ms. A tap just before landing still jumps.
+  const wantJump = jumpHeld || tick <= p.jumpBufferUntil;
 
   // --- horizontal: acceleration / deceleration (Mario feel) ---
   const accel = p.onGround ? ACCEL_GROUND : ACCEL_AIR;
@@ -201,14 +234,24 @@ function stepPlayer(p) {
     p.vx += (p.vx < 0 ? accel * 1.6 : accel);
     p.facing = 1;
   } else {
-    p.vx *= p.onGround ? FRICTION_GROUND : FRICTION_AIR;
+    // No input: on the ground, brake HARD with a fixed deceleration
+    // (Mario-like: release the key and the character stops almost at
+    // once). In the air, only gentle drag — momentum is preserved,
+    // so jumps still carry. Direction-change skid (the 1.6x accel
+    // above) is untouched.
+    if (p.onGround) {
+      const s = Math.sign(p.vx);
+      p.vx -= s * Math.min(Math.abs(p.vx), DECEL_GROUND);
+    } else {
+      p.vx *= FRICTION_AIR;
+    }
     if (Math.abs(p.vx) < 0.15) p.vx = 0;
   }
   p.vx = Math.max(-MAX_SPEED, Math.min(MAX_SPEED, p.vx));
 
   // --- jump: ground, coyote time, or buffered input; hold = high jump ---
   const canJump = p.onGround || tick <= p.coyoteUntil;
-  if (jumpHeld && canJump && (edge || tick <= p.jumpBufferUntil || p.justLanded)) {
+  if (wantJump && canJump) {
     p.vy = JUMP_VY;
     p.onGround = false;
     p.coyoteUntil = -1;
@@ -229,9 +272,14 @@ function stepPlayer(p) {
   const wasOnGround = p.onGround;
   let nx = p.x + p.vx;
   nx = Math.max(0, Math.min(WORLD_W - PLAYER_W, nx));
+  // GATE WALL (bypass fix): while the gate is closed, x=1150 is a hard
+  // wall at ANY height — the old condition `p.y + PLAYER_H > GATE.y`
+  // let a player jump over it from a teammate's head (rider's feet reach
+  // ~361 at the jump apex, above GATE.y=380), so stacking could bypass
+  // the co-op gate entirely. The gate opens ONLY via the plate now.
   if (!GATE.open) {
-    if (p.vx > 0 && p.x + PLAYER_W <= GATE.x && nx + PLAYER_W > GATE.x && p.y + PLAYER_H > GATE.y) nx = GATE.x - PLAYER_W;
-    if (p.vx < 0 && p.x >= GATE.x + GATE.w && nx < GATE.x + GATE.w && p.y + PLAYER_H > GATE.y) nx = GATE.x + GATE.w;
+    if (p.vx > 0 && p.x + PLAYER_W <= GATE.x && nx + PLAYER_W > GATE.x) nx = GATE.x - PLAYER_W;
+    if (p.vx < 0 && p.x >= GATE.x + GATE.w && nx < GATE.x + GATE.w) nx = GATE.x + GATE.w;
   }
   // Camera wall: nobody leaves the shared 960px window.
   nx = Math.max(camera.left, Math.min(camera.left + CAM_W - PLAYER_W, nx));
@@ -322,13 +370,16 @@ function stepInteractions() {
       if (!c.taken && Math.hypot(cx - c.x, cy - c.y) < 30) { c.taken = true; p.coins += 1; }
     }
   }
-  // Enemies: stomp kills, side touch hurts.
+  // Enemies: stomp kills, side touch hurts. Hitbox = drawn body
+  // (ENEMY_OX/OY/W/H): the stomp window is measured from the VISIBLE
+  // top of the goomba (e.y + ENEMY_OY), not from its anchor y.
   for (const p of players.values()) {
     for (const e of enemies) {
       if (!e.alive) continue;
-      const overlap = p.x + PLAYER_W > e.x && p.x < e.x + 24 && p.y + PLAYER_H > e.y && p.y < e.y + 24;
+      const overlap = p.x + PLAYER_W > e.x + ENEMY_OX && p.x < e.x + ENEMY_OX + ENEMY_W
+        && p.y + PLAYER_H > e.y + ENEMY_OY && p.y < e.y + ENEMY_OY + ENEMY_H;
       if (!overlap) continue;
-      const stomping = p.vy > 0 && (p.y + PLAYER_H) - e.y < 16;
+      const stomping = p.vy > 0 && (p.y + PLAYER_H) - (e.y + ENEMY_OY) < 16;
       if (stomping) {
         e.alive = false; e.respawnAt = tick + 100; // 5 s
         p.vy = -13; // stomp bounce, scaled for g=1.4 (same ~60px bounce)
@@ -452,7 +503,7 @@ wss.on('connection', (ws) => {
         onGround: false, hp: 3, coins: 0, invulnUntil: 0,
         pending: { move: 'none', jump: false },
         ready: false, coyoteUntil: -1, jumpBufferUntil: -1, justLanded: false,
-        prevJump: false, squash: 0, supportId: null, facing: 1,
+        prevJump: false, jumpQueued: false, squash: 0, supportId: null, facing: 1,
         prevX: SPAWN.x + slot * 36, prevY: SPAWN.y, dx: 0, jumpTick: -100,
       });
       ws.send(JSON.stringify({ type: 'joined', playerId, name, tick }));
@@ -480,6 +531,11 @@ wss.on('connection', (ws) => {
     }
     if (msg.type === 'action') {
       const move = ['left', 'right', 'none'].includes(msg.move) ? msg.move : 'none';
+      // TAP LATCH: a jump press is an EVENT, not a level. Latch the
+      // rising edge here, at receipt time — if the press and the release
+      // both arrive between two 50 ms ticks, the held `pending` alone
+      // would only ever show jump=false and the tap would vanish.
+      if (msg.jump === true && p.pending.jump !== true) p.jumpQueued = true;
       p.pending = { move, jump: msg.jump === true };
       return;
     }

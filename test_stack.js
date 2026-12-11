@@ -91,7 +91,17 @@ const loop = setInterval(() => {
       console.log(`[stack] carry start: base x=${b.x}, rider x=${r.x}`);
     }
   } else if (phase === 'carry') {
-    send(base, { move: 'right', jump: false });
+    // Base walks right, jumping gaps and goombas on the way — without
+    // the jump the base walks off the first gap (x 400-480) and falls
+    // into the pit, dragging the rider down with it. (The old input-drop
+    // bug made the base run at ~half speed, so it never reached the gap
+    // in 2.5 s and the test passed by accident.)
+    const st = base.state;
+    const probeX = b.x + 34;
+    const feetY = b.y + 36;
+    const gapAhead = b.onGround && !st.platforms.some((pl) => probeX > pl.x && probeX < pl.x + pl.w && pl.y >= feetY && pl.y - feetY < 140);
+    const enemyNear = st.enemies.some((e) => e.alive && Math.abs(e.x - b.x) < 70 && Math.abs(e.y - b.y) < 40);
+    send(base, { move: 'right', jump: b.onGround && (gapAhead || enemyNear) });
     send(rider, { move: 'none', jump: false });
     if (now - phaseAt > 2500) {
       carryEndX = b.x;

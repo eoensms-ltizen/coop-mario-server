@@ -82,8 +82,23 @@ ws.onmessage = (e) => {
   else if (msg.type === 'error') { log('오류: ' + msg.message); }
 };
 ws.onclose = () => log('서버 연결이 끊어졌어요. 서버가 켜져 있는지 확인하세요.');
-window.addEventListener('keydown', e => { keys[e.key] = true; if (e.key === ' ') e.preventDefault(); });
-window.addEventListener('keyup', e => { keys[e.key] = false; });
+// INPUT-LAG FIX: the old code polled the keys every 50 ms and the server
+// reset the action to 'none' every tick, so the two unsynchronised 50 ms
+// loops dropped inputs and short jump taps vanished between polls. Now
+// the client sends its CURRENT intent the instant a key goes down/up AND
+// on every animation frame (~60 Hz); the server holds the last action
+// until a new one arrives, so no tick ever runs on an empty input.
+function currentMove(){
+  if (keys['ArrowLeft']) return 'left';
+  if (keys['ArrowRight']) return 'right';
+  return 'none';
+}
+function sendAction(){
+  if (ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: 'action', move: currentMove(), jump: !!keys[' '] }));
+}
+window.addEventListener('keydown', e => { keys[e.key] = true; if (e.key === ' ') e.preventDefault(); sendAction(); });
+window.addEventListener('keyup', e => { keys[e.key] = false; sendAction(); });
 function sendChat(){
   const inp = document.getElementById('chat');
   if (!inp.value.trim()) return;
@@ -91,13 +106,6 @@ function sendChat(){
   inp.value = '';
 }
 document.getElementById('chat').addEventListener('keydown', e => { if (e.key === 'Enter') sendChat(); });
-setInterval(() => {
-  if (ws.readyState !== 1) return;
-  let move = 'none';
-  if (keys['ArrowLeft']) move = 'left';
-  else if (keys['ArrowRight']) move = 'right';
-  ws.send(JSON.stringify({type:'action', move, jump: !!keys[' ']}));
-}, 50);
 
 function lerpPlayer(prev, cur, t){
   if (!prev) return cur;
@@ -185,7 +193,14 @@ function draw(now){
   if (now - fpsAt >= 1000) { fpsEl.textContent = 'FPS: ' + frames + ' · 서버 틱: 20Hz'; frames = 0; fpsAt = now; }
   if (!state) { ctx.fillStyle='#5db2f0'; ctx.fillRect(0,0,VIEW_W,VIEW_H); ctx.fillStyle='#fff'; ctx.font='20px sans-serif'; ctx.fillText('서버에 연결 중…', 20, 40); return; }
   const t = Math.min(1, (now - lastStateAt) / 50);
-  const players = state.players.map(p => lerpPlayer(prevState, p, t));
+  // VISUAL-LAG FIX: my own character is drawn at the LATEST server
+  // position with NO interpolation — the old lerp added ~50-100 ms of
+  // visual lag on top of the network, so the character felt like it was
+  // dragging behind my fingers. Other players are still interpolated
+  // (their motion is smooth that way and a little lag doesn't matter).
+  const players = state.players.map(p => (p.id === myId ? p : lerpPlayer(prevState, p, t)));
+  // Input is also sent every frame (see sendAction): rAF is the send loop now.
+  sendAction();
   // 카메라: 서버가 계산한 윈도우를 그대로 쓴다 (왼쪽끝/오른쪽끝 플레이어 중앙 기준).
   // 단, 서버가 camera를 안 보내는 구버전이면 0에 고정되는 버그가 있어서
   // 그 경우 클라이언트가 같은 마리오 규칙(중앙 40% 포커스, 오른쪽으로만 이동)으로 직접 계산한다.
@@ -203,7 +218,9 @@ function draw(now){
     }
     targetCam = camFloor;
   }
-  camX += (targetCam - camX) * Math.min(1, dt * 6);
+  // Camera follow is faster now (dt*14, was dt*6): the old smoothing
+  // lagged ~150 ms behind the server camera, so the view felt detached.
+  camX += (targetCam - camX) * Math.min(1, dt * 14);
   const X = x => x - camX;
   // 세로 오프셋: 월드 y 60~600 구간이 보이게 한다. 지면(월드 y540~600)은
   // 화면 y480~540에 그려져 흙+풀 60px이 보인다. 하늘/구름/태양/새는 화면 기준이라 오프셋 없음.
@@ -270,6 +287,19 @@ function draw(now){
     if (p.type === 'cloud') {
       ctx.fillStyle = '#fff'; rr(X(p.x), Y(p.y), p.w, p.h, 11); ctx.fill();
       ctx.fillStyle = '#dcefff'; ctx.fillRect(X(p.x) + 4, Y(p.y) + p.h - 5, p.w - 8, 5);
+      // ONE-WAY PLATFORM cue: clouds are one-way — you jump up through
+      // them from below and land on top, but you can never hit your head
+      // on them from underneath. The up-arrow on the cloud + the dashed
+      // line under it say "pass through from below" at a glance.
+      const ax = X(p.x) + p.w / 2, ay = Y(p.y) + p.h / 2;
+      ctx.fillStyle = 'rgba(120,170,220,0.9)';
+      ctx.beginPath();
+      ctx.moveTo(ax - 6, ay + 3); ctx.lineTo(ax, ay - 4); ctx.lineTo(ax + 6, ay + 3);
+      ctx.lineTo(ax + 3, ay + 3); ctx.lineTo(ax + 3, ay + 6); ctx.lineTo(ax - 3, ay + 6); ctx.lineTo(ax - 3, ay + 3);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(120,170,220,0.7)'; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(X(p.x) + 6, Y(p.y) + p.h + 5); ctx.lineTo(X(p.x) + p.w - 6, Y(p.y) + p.h + 5); ctx.stroke();
+      ctx.setLineDash([]);
     } else {
       ctx.fillStyle = '#9c5a24'; ctx.fillRect(X(p.x), Y(p.y), p.w, p.h);
       ctx.fillStyle = '#7c451a';
