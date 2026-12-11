@@ -30,14 +30,15 @@ const PLAYER_H = 36;
 
 // ---------------------------------------------------------------- level ---
 const PLATFORMS = [
-  { x: 0, y: 540, w: 400, h: 60 },    // start ground
-  { x: 480, y: 540, w: 380, h: 60 },  // middle ground (gap 400-480)
-  { x: 940, y: 540, w: 660, h: 60 },  // far ground (gap 860-940)
-  { x: 180, y: 440, w: 120, h: 16 },  // floating
-  { x: 560, y: 440, w: 120, h: 16 },
-  { x: 880, y: 460, w: 80, h: 16 },
-  { x: 1350, y: 440, w: 120, h: 16 },
+  { x: 0, y: 540, w: 400, h: 60, type: 'ground' },    // start ground
+  { x: 480, y: 540, w: 380, h: 60, type: 'ground' },  // middle ground (gap 400-480)
+  { x: 940, y: 540, w: 660, h: 60, type: 'ground' },  // far ground (gap 860-940)
+  { x: 180, y: 440, w: 120, h: 16, type: 'cloud' },  // floating
+  { x: 560, y: 440, w: 120, h: 16, type: 'cloud' },
+  { x: 880, y: 460, w: 80, h: 16, type: 'cloud' },
+  { x: 1350, y: 440, w: 120, h: 16, type: 'cloud' },
 ];
+const PLAYER_COLORS = { '상훈': '#ffb400', 'Muse': '#e63b2e', 'Claude': '#2470e0', 'Codex': '#7c4dff', 'ChatGPT': '#12a150' };
 // Co-op gate: a wall at x=1150 that blocks the path until at least 2 players
 // stand on the pressure plate (x 980-1080, on the far ground) at the same time.
 // FIX: the old floating platform at x 1100 y 440 let a single player jump over
@@ -207,9 +208,10 @@ function publicState() {
     type: 'state',
     tick,
     players: [...players.values()].map((p) => ({
-      id: p.id, name: p.name, x: Math.round(p.x), y: Math.round(p.y),
+      id: p.id, name: p.name, x: +p.x.toFixed(2), y: +p.y.toFixed(2),
       vx: +p.vx.toFixed(2), vy: +p.vy.toFixed(2),
       onGround: p.onGround, hp: p.hp, coins: p.coins,
+      color: PLAYER_COLORS[p.name] || '#e67e22',
     })),
     platforms: PLATFORMS,
     enemies: enemies.map((e) => ({ id: e.id, x: Math.round(e.x), y: e.y, vx: e.vx, alive: e.alive })),
