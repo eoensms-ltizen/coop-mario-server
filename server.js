@@ -11,9 +11,14 @@
 //   start alone (1 of 1 ready). After a round is won, everyone goes back
 //   to the lobby and must ready up again.
 //   CAMERA WALL — the 960px-wide screen is itself a wall. Each tick the
-//   server takes the center of the leftmost/rightmost players and clamps
+//   server takes the midpoint of the leftmost/rightmost players and clamps
 //   every player inside that window. Nobody can run ahead alone: the
 //   group only advances right together.
+//   SUPER MARIO CAMERA — the window's anchor (the midpoint) sits at 40%
+//   of the screen width, and once the camera moves right it NEVER moves
+//   back left; it stops at the level end (left = 640). A trailing player
+//   is clamped to the window's left edge, so after the camera advances
+//   they cannot walk back left past it.
 //   MARIO FEEL — acceleration/deceleration, variable jump height (hold
 //   space = high jump, release early = low jump), coyote time (~100ms),
 //   jump buffer (~150ms), landing squash.
@@ -43,23 +48,30 @@ const WORLD_W = 1600;
 const WORLD_H = 600;
 
 // --- Mario-feel tuning (per 50 ms tick) ---
-const GRAVITY = 0.7;
-const JUMP_VY = -14.0;      // full jump: ~140px high (was -13.5, ~130px)
-const JUMP_CUT_VY = -5.5;   // releasing jump early caps the rise -> low jump
+// 2x SPEED PASS (2026-12-11): everything roughly doubled from the
+// 2026-12-10 values, keeping jump HEIGHT the same. Jump height is
+// v^2/(2g): 20^2/(2*1.4) ≈ 143px, same as 14^2/(2*0.7) ≈ 140px — but
+// the rise is now ~14 ticks instead of ~20, and the fall is faster too.
+const GRAVITY = 1.4;
+const JUMP_VY = -20.0;      // full jump: ~143px high (same height, faster)
+const JUMP_CUT_VY = -8.0;   // releasing jump early caps the rise -> low jump
 const JUMP_CUT_GRACE_TICKS = 3; // no cut for the first ~150ms after takeoff:
   // AI clients send jump as a 1-tick pulse, and a human tap is ~2 ticks —
   // cutting on tick 1 would clip every bot jump to a ~40px hop.
-const MAX_FALL = 17;
-const MAX_SPEED = 6.5;      // was 4 — noticeably faster
-const ACCEL_GROUND = 0.9;   // acceleration on the ground
-const ACCEL_AIR = 0.55;     // air control (weaker than ground)
-const FRICTION_GROUND = 0.72; // no input on ground: vx *= this per tick
-const FRICTION_AIR = 0.94;  // no input in air: keep most momentum
+const MAX_FALL = 30;
+const MAX_SPEED = 13.0;     // was 6.5 — doubled
+const ACCEL_GROUND = 2.2;   // acceleration on the ground (was 0.9; a bit
+  // over 2x so the first step bites immediately)
+const ACCEL_AIR = 1.1;      // air control (weaker than ground)
+const FRICTION_GROUND = 0.65; // no input on ground: vx *= this per tick
+  // (stronger than 0.72, so stopping from 13 px/tick stays snappy)
+const FRICTION_AIR = 0.90;  // no input in air: keep most momentum
 const COYOTE_TICKS = 2;     // ~100 ms grace after walking off an edge
 const BUFFER_TICKS = 3;     // ~150 ms jump input buffer before landing
 
 // --- Camera wall: the 960px screen is a wall ---
 const CAM_W = 960;
+const CAM_FOCUS = 0.4; // the midpoint anchor sits 40% across the screen (Mario)
 const PLAYER_W = 28;
 const PLAYER_H = 36;
 
@@ -106,6 +118,8 @@ let phase = 'lobby'; // 'lobby' | 'playing'
 let camera = { left: 0, center: CAM_W / 2 };
 
 function resetRound() {
+  // New round: the camera goes back to the start (the only time it moves left).
+  camera = { left: 0, center: CAM_W / 2 };
   coins = COIN_SPOTS.map((c) => ({ ...c, taken: false }));
   enemies = ENEMY_SPOTS.map((e) => ({ id: e.id, x: e.x, y: 540 - 24, vx: -1, minX: e.minX, maxX: e.maxX, alive: true, respawnAt: 0 }));
   GATE.open = false;
@@ -126,8 +140,13 @@ function resetRound() {
 resetRound();
 
 // -------------------------------------------------------------- camera ----
-// The screen is a wall: window = 960px wide, centered on the midpoint
-// between the leftmost and rightmost player. Everyone is clamped inside.
+// Super Mario camera: window = 960px wide. The anchor is the midpoint
+// between the leftmost and rightmost player (so the group only advances
+// right together), placed at 40% of the screen width. Once the camera
+// moves right it NEVER moves back left (Math.max against the previous
+// left); it stops at the level end (left = WORLD_W - CAM_W = 640).
+// A trailing player is clamped to the window's left edge by stepPlayer,
+// so after the camera advances they cannot walk back left past it.
 function updateCamera() {
   if (players.size === 0) { camera = { left: 0, center: CAM_W / 2 }; return; }
   let minX = Infinity, maxX = -Infinity;
@@ -135,9 +154,10 @@ function updateCamera() {
     minX = Math.min(minX, p.x);
     maxX = Math.max(maxX, p.x + PLAYER_W);
   }
-  const center = (minX + maxX) / 2;
-  const left = Math.max(0, Math.min(WORLD_W - CAM_W, center - CAM_W / 2));
-  camera = { left, center };
+  const anchor = (minX + maxX) / 2;
+  const desired = Math.max(0, Math.min(WORLD_W - CAM_W, anchor - CAM_W * CAM_FOCUS));
+  const left = Math.max(camera.left, desired); // Mario: never scrolls back
+  camera = { left, center: left + CAM_W / 2 };
 }
 
 function readyCounts() {
@@ -228,7 +248,8 @@ function stepPlayer(p) {
         p.y = pl.y - PLAYER_H; p.vy = 0; p.onGround = true;
         p.justLanded = !wasOnGround;
         // Landing squash: harder landing = stronger squash (decays in client).
-        p.squash = impact > 10 ? 1 : impact > 6 ? 0.6 : 0.3;
+        // (Thresholds scaled for the 2x pass: landing vy now reaches ~20.)
+        p.squash = impact > 16 ? 1 : impact > 10 ? 0.6 : 0.3;
       }
     }
   }
@@ -237,9 +258,11 @@ function stepPlayer(p) {
   if (!p.onGround && wasOnGround && p.vy >= 0) p.coyoteUntil = tick + COYOTE_TICKS;
   if (p.onGround) p.coyoteUntil = tick;
 
-  if (p.y > WORLD_H + 80) { // fell into a pit: lose 1 hp, respawn at start
+  if (p.y > WORLD_H + 80) { // fell into a pit: lose 1 hp, respawn
+    // Respawn at the start — but never left of the camera window, or the
+    // player would sit off-screen for a tick (camera never scrolls back).
     p.hp -= 1;
-    p.x = SPAWN.x + p.slot * 36; p.y = SPAWN.y; p.vx = 0; p.vy = 0;
+    p.x = Math.max(SPAWN.x + p.slot * 36, camera.left); p.y = SPAWN.y; p.vx = 0; p.vy = 0;
     p.supportId = null; p.squash = 0;
     if (p.hp <= 0) { p.hp = 3; p.coins = Math.max(0, p.coins - 2); }
   }
@@ -258,7 +281,7 @@ function resolveStacking() {
         const impact = a.vy;
         a.y = b.y - PLAYER_H; a.vy = 0; a.onGround = true;
         a.justLanded = true; a.supportId = b.id;
-        a.squash = impact > 10 ? 1 : impact > 6 ? 0.6 : 0.3;
+        a.squash = impact > 16 ? 1 : impact > 10 ? 0.6 : 0.3;
       }
     }
   }
@@ -308,13 +331,13 @@ function stepInteractions() {
       const stomping = p.vy > 0 && (p.y + PLAYER_H) - e.y < 16;
       if (stomping) {
         e.alive = false; e.respawnAt = tick + 100; // 5 s
-        p.vy = -9;
+        p.vy = -13; // stomp bounce, scaled for g=1.4 (same ~60px bounce)
       } else if (tick >= p.invulnUntil) {
         p.hp -= 1; p.invulnUntil = tick + 20; // 1 s of invulnerability
-        p.vx = p.x + PLAYER_W / 2 < e.x + 12 ? -6 : 6;
-        p.vy = -6;
+        p.vx = p.x + PLAYER_W / 2 < e.x + 12 ? -8 : 8;
+        p.vy = -9;
         if (p.hp <= 0) {
-          p.hp = 3; p.x = SPAWN.x + p.slot * 36; p.y = SPAWN.y; p.vx = 0; p.vy = 0;
+          p.hp = 3; p.x = Math.max(SPAWN.x + p.slot * 36, camera.left); p.y = SPAWN.y; p.vx = 0; p.vy = 0;
           p.supportId = null;
           broadcast({ type: 'chat', playerId: 'server', name: '서버', text: `${p.name}이(가) 쓰러져서 시작으로 돌아갔어요.`, tick });
         }

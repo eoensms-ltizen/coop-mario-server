@@ -155,8 +155,9 @@ function groundAhead(state, me, aheadX) {
 
 // Jump latch: this client sends jump as a 1-tick pulse, but the server's
 // variable-jump cut would clip a 1-tick pulse to a ~40px hop. Hold the
-// button for the full rise (~18 ticks) so a bot jump is a full jump,
-// like a human holding space. (openai_client.js shares this function.)
+// button for the full rise (~14 ticks at the 2x physics, latched to 18
+// to be safe) so a bot jump is a full jump, like a human holding space.
+// (openai_client.js shares this function.)
 let jumpLatch = 0;
 
 function executePlan(state, me, plan) {
@@ -168,8 +169,10 @@ function executePlan(state, me, plan) {
     action.jump = true;
   }
   // Reflex 2: enemy close ahead on the ground -> jump (stomp or clear it).
+  // Range 70px (was 55): top speed doubled to 13 px/tick, so the bot
+  // closes on enemies ~2x faster and needs the earlier warning.
   const enemyNear = state.enemies.some(
-    (e) => e.alive && Math.abs(e.x - me.x) < 55 && Math.abs(e.y - me.y) < 40,
+    (e) => e.alive && Math.abs(e.x - me.x) < 70 && Math.abs(e.y - me.y) < 40,
   );
   if (me.onGround && enemyNear) action.jump = true;
 
@@ -186,9 +189,10 @@ function executePlan(state, me, plan) {
   }
   // Jump for a coin floating above me — but ONLY when (nearly) stopped
   // directly under it. Jumping at full speed from 30px away sails the bot
-  // ~260px past the coin (full jump airtime ~40 ticks) — straight into
-  // the next pit. The steering above already brakes to a stop under the
-  // coin (move='none' within 12px of targetX); this jump fires from there.
+  // ~360px past the coin (full jump airtime ~28 ticks at 13 px/tick) —
+  // straight into the next pit. The steering above already brakes to a
+  // stop under the coin (move='none' within 12px of targetX); this jump
+  // fires from there.
   const coinAbove = state.coins.find(
     (c) => !c.taken && Math.abs(c.x - (me.x + 14)) < 12 && c.y < me.y - 30,
   );

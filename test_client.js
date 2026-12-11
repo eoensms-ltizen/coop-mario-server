@@ -75,14 +75,14 @@ setTimeout(() => {
   console.log(`phase lobby seen: ${sawLobby}, phase playing seen: ${sawPlaying} (lobby -> ready -> playing)`);
   console.log(`frozen in lobby: max x before ready = ${maxXBeforeReady} (spawn 40 — must stay ~40, lobby blocks movement)`);
   console.log(`max x reached  : ${maxX} (spawn 40, gate wall 1122, goal 1520 — single bot stops at the gate)`);
-  console.log(`max |vx|       : ${maxSpeed.toFixed(2)} (Mario feel: expect ~6.5, old speed was 4.0)`);
+  console.log(`max |vx|       : ${maxSpeed.toFixed(2)} (Mario feel: expect ~13.0 after the 2x speed pass, was 6.5)`);
   console.log(`coins collected: ${coins}`);
   console.log(`camera at gate : left=${camAtGate ? camAtGate.left : '?'}, center=${camAtGate ? camAtGate.center : '?'} (window follows the player)`);
   console.log(`camera at end  : left=${lastCamera ? lastCamera.left : '?'}, center=${lastCamera ? lastCamera.center : '?'}`);
   console.log(`gate           : open=${lastGate ? lastGate.open : '?'} (single player cannot open it — needs 2 on the plate)`);
   console.log(`chat sent      : ${chatSent}, chat broadcast seen: ${chatSeen}`);
   const frozen = maxXBeforeReady <= 80;
-  const ok = ticks >= 400 && sawLobby && sawPlaying && frozen && maxX > 1000 && maxSpeed > 5 && chatSeen;
+  const ok = ticks >= 400 && sawLobby && sawPlaying && frozen && maxX > 1000 && maxSpeed > 10 && chatSeen;
   console.log(ok ? 'PASS' : 'FAIL');
   process.exit(ok ? 0 : 1);
 }, DURATION_MS);

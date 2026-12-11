@@ -63,7 +63,7 @@ const loop = setInterval(() => {
   if (phase === 'approach') {
     // Walk toward Base until close, brake to a stop, then jump straight up
     // so the Rider falls back down onto Base's head. Jumping at full speed
-    // would fly straight over the head (airtime ~40 ticks).
+    // would fly straight over the head (airtime ~28 ticks at 13 px/tick).
     send(base, { move: 'none', jump: false });
     const dx = b.x - r.x; // >0: Base is right of Rider
     if (Math.abs(dx) > 30) {
