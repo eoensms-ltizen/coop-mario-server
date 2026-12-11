@@ -2,20 +2,27 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>협동 마리오 — 사람 플레이어</title>
 <style>
-  body { font-family: sans-serif; background: #1a1a2e; color: #eee; margin: 0; padding: 16px; }
-  canvas { background: #87ceeb; display: block; border: 2px solid #fff; }
-  #log { height: 120px; overflow-y: auto; background: #111; padding: 8px; margin-top: 8px; font-size: 14px; }
-  input { width: 70%; padding: 8px; }
-  button { padding: 8px 12px; }
+  * { box-sizing: border-box; }
+  body { font-family: sans-serif; background: #141428; color: #eee; margin: 0; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 4px 0 10px; color: #bbb; font-size: 14px; }
+  canvas { background: #87ceeb; display: block; border-radius: 12px; width: 100%; max-width: 960px; height: auto; }
+  #log { height: 110px; overflow-y: auto; background: #111; padding: 8px; margin-top: 8px; font-size: 14px; border-radius: 8px; max-width: 960px; }
+  .row { display: flex; gap: 8px; margin-top: 8px; max-width: 960px; }
+  input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; }
+  button { padding: 10px 16px; border-radius: 8px; border: 0; background: #3498db; color: #fff; cursor: pointer; }
+  #fps { color: #aaa; font-size: 13px; margin-top: 6px; }
 </style>
 </head>
 <body>
 <h1>협동 마리오 — 사람 플레이어 (상훈)</h1>
-<p>서버: <code>ws://localhost:3001</code> — 방향키 ← → 이동, 스페이스 점프. 채팅은 아래 입력창.</p>
-<canvas id="c" width="800" height="300"></canvas>
-<div>
+<p>서버: <code>ws://localhost:3001</code> · 방향키 ← → 이동, 스페이스 점프 · 카메라가 나를 따라가요.</p>
+<canvas id="c" width="960" height="540"></canvas>
+<div id="fps">FPS: — · 핑: —</div>
+<div class="row">
   <input id="chat" placeholder="채팅 입력 (예: 도와줘, 따라와, 가자)">
   <button onclick="sendChat()">보내기</button>
 </div>
@@ -23,17 +30,22 @@
 <script>
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 const logEl = document.getElementById('log');
-const SCALE = 0.5;
-let state = null;
+const fpsEl = document.getElementById('fps');
+const VIEW_W = 960, VIEW_H = 540, WORLD_H = 600;
+let state = null, prevState = null, lastStateAt = 0;
+let myId = null, myName = '상훈';
+let camX = 0;
+let frames = 0, fpsAt = performance.now(), fps = 0;
+let pingMs = null, pingSentAt = 0;
+
 const ws = new WebSocket('ws://localhost:3001');
 const keys = {};
-let myId = null;
-function log(m){ logEl.innerHTML += m + '<br>'; logEl.scrollTop = logEl.scrollHeight; }
-ws.onopen = () => { ws.send(JSON.stringify({type:'join', name:'상훈'})); log('서버에 연결됨. 상훈으로 참가 중…'); };
+function log(m){ const d=document.createElement('div'); d.innerHTML=m; logEl.appendChild(d); while(logEl.children.length>60) logEl.removeChild(logEl.firstChild); logEl.scrollTop=logEl.scrollHeight; }
+ws.onopen = () => { ws.send(JSON.stringify({type:'join', name: myName})); log('서버에 연결됨. 상훈으로 참가 중…'); };
 ws.onmessage = (e) => {
   const msg = JSON.parse(e.data);
   if (msg.type === 'joined') { myId = msg.playerId; log('참가 완료: ' + msg.name); }
-  else if (msg.type === 'state') { state = msg; draw(); }
+  else if (msg.type === 'state') { prevState = state; state = msg; lastStateAt = performance.now(); }
   else if (msg.type === 'chat') { log('<b>' + msg.name + ':</b> ' + msg.text); }
   else if (msg.type === 'error') { log('오류: ' + msg.message); }
 };
@@ -47,7 +59,7 @@ function sendChat(){
   inp.value = '';
 }
 document.getElementById('chat').addEventListener('keydown', e => { if (e.key === 'Enter') sendChat(); });
-// 매 틱(50ms)마다 의도 전송
+// 액션 전송: 50ms 간격 유지 (서버 틱과 동일). 렌더링은 별개로 rAF로 돌려 프레임을 안 떨어뜨려요.
 setInterval(() => {
   if (ws.readyState !== 1) return;
   let move = 'none';
@@ -55,39 +67,104 @@ setInterval(() => {
   else if (keys['ArrowRight']) move = 'right';
   ws.send(JSON.stringify({type:'action', move, jump: !!keys[' ']}));
 }, 50);
-function draw(){
-  if (!state) return;
-  ctx.clearRect(0,0,800,300);
-  // 플랫폼
-  ctx.fillStyle = '#8b4513';
-  for (const p of state.platforms) ctx.fillRect(p.x*SCALE, p.y*SCALE, p.w*SCALE, p.h*SCALE);
-  // 발판 (게이트 앞)
-  ctx.fillStyle = '#ffd700';
-  ctx.fillRect(980*SCALE, 534*SCALE, 100*SCALE, 6*SCALE);
-  // 게이트 벽
-  ctx.fillStyle = state.gate.open ? '#2ecc71' : '#e74c3c';
-  ctx.fillRect(state.gate.x*SCALE, state.gate.y*SCALE, state.gate.w*SCALE, state.gate.h*SCALE);
-  // 코인
-  ctx.fillStyle = '#f1c40f';
-  for (const c of state.coins) if (!c.taken) { ctx.beginPath(); ctx.arc(c.x*SCALE, c.y*SCALE, 6, 0, 7); ctx.fill(); }
-  // 적
-  ctx.fillStyle = '#8b0000';
-  for (const e of state.enemies) if (e.alive) ctx.fillRect(e.x*SCALE, e.y*SCALE, 12, 12);
-  // 골 깃발
-  ctx.fillStyle = '#2ecc71';
-  ctx.fillRect(state.goal.x*SCALE, (state.goal.y-60)*SCALE, 4, 60);
-  ctx.fillStyle = '#2ecc71';
-  ctx.font = '12px sans-serif'; ctx.fillText('GOAL', state.goal.x*SCALE - 10, (state.goal.y-65)*SCALE);
-  // 플레이어
-  for (const p of state.players) {
-    ctx.fillStyle = p.id === myId ? '#3498db' : '#e67e22';
-    ctx.fillRect(p.x*SCALE, p.y*SCALE, 14, 18);
-    ctx.fillStyle = '#fff'; ctx.font = '11px sans-serif';
-    ctx.fillText(p.name + ' ♥' + p.hp + ' ●' + p.coins, p.x*SCALE - 10, p.y*SCALE - 5);
-  }
-  ctx.fillStyle = '#fff'; ctx.font = '13px sans-serif';
-  ctx.fillText('게이트: ' + (state.gate.open ? '열림!' : '닫힘 (발판에 ' + state.gate.playersOnGate + '/2명)'), 10, 20);
+
+// 보간: 서버 상태는 20Hz로 오지만, 화면은 60fps로 그려요. 이전 상태와 현재 상태 사이를 부드럽게 이어요.
+function lerpPlayer(prev, cur, t){
+  if (!prev) return cur;
+  const pp = prev.players.find(p => p.id === cur.id);
+  if (!pp) return cur;
+  return { ...cur, x: pp.x + (cur.x - pp.x) * t, y: pp.y + (cur.y - pp.y) * t };
 }
+function draw(now){
+  requestAnimationFrame(draw);
+  frames++;
+  if (now - fpsAt >= 1000) { fps = frames; frames = 0; fpsAt = now; fpsEl.textContent = 'FPS: ' + fps + ' · 서버 틱: 20Hz · 카메라: 플레이어 따라가기'; }
+  if (!state) { ctx.fillStyle='#87ceeb'; ctx.fillRect(0,0,VIEW_W,VIEW_H); ctx.fillStyle='#fff'; ctx.font='20px sans-serif'; ctx.fillText('서버에 연결 중…', 20, 40); return; }
+  const t = Math.min(1, (now - lastStateAt) / 50);
+  const players = state.players.map(p => lerpPlayer(prevState, p, t));
+  const me = players.find(p => p.id === myId) || players[0];
+  // 카메라: 나를 중심으로, 월드 끝에 닿으면 멈춰요.
+  const targetCam = me ? Math.max(0, Math.min(1600 - VIEW_W, me.x + 14 - VIEW_W / 2)) : 0;
+  camX += (targetCam - camX) * 0.15;
+
+  // 하늘 그라데이션
+  const sky = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  sky.addColorStop(0, '#5db9f0'); sky.addColorStop(1, '#bfe8ff');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  // 구름
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  const cloudX = (now / 40) % 1100;
+  for (const [cx, cy, s] of [[200, 70, 1], [600, 110, 1.4], [1000, 60, 0.8]]) {
+    const x = ((cx - cloudX) % 1100 + 1100) % 1100 - 100;
+    ctx.beginPath(); ctx.ellipse(x, cy, 50*s, 18*s, 0, 0, 7); ctx.fill();
+  }
+  // 먼 언덕
+  ctx.fillStyle = '#7ec850';
+  ctx.beginPath(); ctx.ellipse(200 - camX*0.2, 540, 300, 90, 0, Math.PI, 0); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(900 - camX*0.2, 540, 340, 110, 0, Math.PI, 0); ctx.fill();
+
+  const X = x => x - camX;
+  // 플랫폼: 흙 + 풀
+  for (const p of state.platforms) {
+    ctx.fillStyle = '#8b5a2b'; ctx.fillRect(X(p.x), p.y, p.w, p.h);
+    ctx.fillStyle = '#3fae4a'; ctx.fillRect(X(p.x), p.y, p.w, 12);
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    for (let bx = p.x + 20; bx < p.x + p.w; bx += 40) ctx.fillRect(X(bx), p.y + 22, 18, 8);
+  }
+  // 발판
+  ctx.fillStyle = '#ffd700';
+  ctx.fillRect(X(980), 534, 100, 6);
+  ctx.fillStyle = '#fff'; ctx.font = '12px sans-serif';
+  ctx.fillText('▲ 같이 밟기', X(980), 528);
+  // 게이트 벽
+  ctx.fillStyle = state.gate.open ? '#2ecc71' : '#c0392b';
+  ctx.fillRect(X(state.gate.x), state.gate.y, state.gate.w, state.gate.h);
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.fillRect(X(state.gate.x), state.gate.y, state.gate.w, 6);
+  // 코인: 반짝이는 금화
+  for (const c of state.coins) {
+    if (c.taken) continue;
+    const bob = Math.sin(now / 300 + c.x) * 3;
+    ctx.fillStyle = '#f1c40f';
+    ctx.beginPath(); ctx.arc(X(c.x), c.y + bob, 10, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff2a8';
+    ctx.beginPath(); ctx.arc(X(c.x) - 3, c.y + bob - 3, 4, 0, 7); ctx.fill();
+  }
+  // 적: 굼바
+  for (const e of state.enemies) {
+    if (!e.alive) continue;
+    ctx.fillStyle = '#7b3f00';
+    ctx.beginPath(); ctx.arc(X(e.x) + 12, e.y + 12, 12, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(X(e.x) + 8, e.y + 8, 3, 0, 7); ctx.arc(X(e.x) + 16, e.y + 8, 3, 0, 7); ctx.fill();
+    ctx.fillStyle = '#000';
+    ctx.beginPath(); ctx.arc(X(e.x) + 8, e.y + 9, 1.5, 0, 7); ctx.arc(X(e.x) + 16, e.y + 9, 1.5, 0, 7); ctx.fill();
+  }
+  // 골 깃발
+  ctx.fillStyle = '#888'; ctx.fillRect(X(state.goal.x), state.goal.y - 90, 4, 90);
+  ctx.fillStyle = '#2ecc71';
+  ctx.beginPath(); ctx.moveTo(X(state.goal.x) + 4, state.goal.y - 90); ctx.lineTo(X(state.goal.x) + 44, state.goal.y - 78); ctx.lineTo(X(state.goal.x) + 4, state.goal.y - 66); ctx.closePath(); ctx.fill();
+  // 플레이어
+  for (const p of players) {
+    const isMe = p.id === myId;
+    ctx.fillStyle = isMe ? '#3498db' : '#e67e22';
+    ctx.fillRect(X(p.x), p.y, 28, 36);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(X(p.x) + 5, p.y + 8, 6, 8);
+    ctx.fillRect(X(p.x) + 17, p.y + 8, 6, 8);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(X(p.x) + 7, p.y + 10, 3, 4);
+    ctx.fillRect(X(p.x) + 19, p.y + 10, 3, 4);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 13px sans-serif';
+    ctx.fillText(p.name + ' ♥' + p.hp + ' ●' + p.coins, X(p.x) - 8, p.y - 8);
+  }
+  // 상태 바
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(10, 10, 300, 26);
+  ctx.fillStyle = '#fff'; ctx.font = '14px sans-serif';
+  ctx.fillText('게이트: ' + (state.gate.open ? '열림!' : '닫힘 (발판 ' + state.gate.playersOnGate + '/2명)') + ' · 코인 ' + state.coins.filter(c => c.taken).length + '/9', 18, 28);
+}
+requestAnimationFrame(draw);
 </script>
 </body>
 </html>
