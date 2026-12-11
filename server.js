@@ -5,12 +5,32 @@
 // the co-op gate and the goal are all decided here. Clients only send
 // intent ({move, jump}); they never send positions.
 //
+// Game flow:
+//   LOBBY — every joined player must send {"type":"ready"}. When ALL
+//   connected players are ready, the round starts. A single player can
+//   start alone (1 of 1 ready). After a round is won, everyone goes back
+//   to the lobby and must ready up again.
+//   CAMERA WALL — the 960px-wide screen is itself a wall. Each tick the
+//   server takes the center of the leftmost/rightmost players and clamps
+//   every player inside that window. Nobody can run ahead alone: the
+//   group only advances right together.
+//   MARIO FEEL — acceleration/deceleration, variable jump height (hold
+//   space = high jump, release early = low jump), coyote time (~100ms),
+//   jump buffer (~150ms), landing squash.
+//   PLAYER STACKING — players can stand on each other's heads. The rider
+//   is carried when the bottom player moves, so two players can build a
+//   tower to reach high places.
+//
 // Protocol (see README.md for the full spec):
 //   -> {"type":"join","name":"Muse"}          => <- {"type":"joined","playerId":"...","tick":N}
+//   -> {"type":"ready"} / {"type":"unready"}  => ready up / cancel (lobby)
 //   -> {"type":"action","move":"left|right|none","jump":true}
 //   -> {"type":"chat","text":"도와줘!"}
-//   <- {"type":"state","tick":N,"players":[...],"platforms":[...],
-//       "enemies":[...],"coins":[...],"goal":{...},"gate":{"open":bool,"playersOnGate":N}}
+//   <- {"type":"state","tick":N,"phase":"lobby|playing","camera":{left,center},
+//       "readyCount":N,"readyTotal":N,
+//       "players":[{...,"ready":bool,"squash":0..1,"facing":1|-1,"supportId":id|null}],
+//       "platforms":[...],"enemies":[...],"coins":[...],
+//       "goal":{...},"gate":{"open":bool,"playersOnGate":N}}
 //   <- {"type":"chat","playerId":"...","name":"...","text":"...","tick":N}
 
 const http = require('http');
@@ -21,10 +41,25 @@ const TICK_MS = 50; // 20 Hz
 const MAX_PLAYERS = 8;
 const WORLD_W = 1600;
 const WORLD_H = 600;
+
+// --- Mario-feel tuning (per 50 ms tick) ---
 const GRAVITY = 0.7;
-const JUMP_VY = -13.5;
-const MAX_FALL = 16;
-const SPEED = 4;
+const JUMP_VY = -14.0;      // full jump: ~140px high (was -13.5, ~130px)
+const JUMP_CUT_VY = -5.5;   // releasing jump early caps the rise -> low jump
+const JUMP_CUT_GRACE_TICKS = 3; // no cut for the first ~150ms after takeoff:
+  // AI clients send jump as a 1-tick pulse, and a human tap is ~2 ticks —
+  // cutting on tick 1 would clip every bot jump to a ~40px hop.
+const MAX_FALL = 17;
+const MAX_SPEED = 6.5;      // was 4 — noticeably faster
+const ACCEL_GROUND = 0.9;   // acceleration on the ground
+const ACCEL_AIR = 0.55;     // air control (weaker than ground)
+const FRICTION_GROUND = 0.72; // no input on ground: vx *= this per tick
+const FRICTION_AIR = 0.94;  // no input in air: keep most momentum
+const COYOTE_TICKS = 2;     // ~100 ms grace after walking off an edge
+const BUFFER_TICKS = 3;     // ~150 ms jump input buffer before landing
+
+// --- Camera wall: the 960px screen is a wall ---
+const CAM_W = 960;
 const PLAYER_W = 28;
 const PLAYER_H = 36;
 
@@ -41,9 +76,9 @@ const PLATFORMS = [
 const PLAYER_COLORS = { '상훈': '#ffb400', 'Muse': '#e63b2e', 'Claude': '#2470e0', 'Codex': '#7c4dff', 'ChatGPT': '#12a150' };
 // Co-op gate: a wall at x=1150 that blocks the path until at least 2 players
 // stand on the pressure plate (x 980-1080, on the far ground) at the same time.
-// FIX: the old floating platform at x 1100 y 440 let a single player jump over
-// the wall, so it was removed and the wall was extended upward (y 380-540)
-// so jumping over it is impossible. The gate now opens ONLY via the plate.
+// The old floating platform at x 1100 y 440 let a single player jump over
+// the wall, so it was removed and the wall was extended upward (y 380-540).
+// The gate now opens ONLY via the plate.
 const GATE = { x: 1150, y: 380, w: 20, h: 160, open: false, playersOnGate: 0 };
 const GOAL = { x: 1520, y: 500 };
 const SPAWN = { x: 40, y: 480 };
@@ -67,6 +102,8 @@ let enemies = [];
 let winners = [];
 let winAtTick = null;
 let playerSeq = 0;
+let phase = 'lobby'; // 'lobby' | 'playing'
+let camera = { left: 0, center: CAM_W / 2 };
 
 function resetRound() {
   coins = COIN_SPOTS.map((c) => ({ ...c, taken: false }));
@@ -80,60 +117,165 @@ function resetRound() {
     p.y = SPAWN.y;
     p.vx = 0; p.vy = 0; p.hp = 3; p.coins = 0;
     p.onGround = false; p.invulnUntil = 0; p.pending = { move: 'none', jump: false };
+    p.coyoteUntil = -1; p.jumpBufferUntil = -1; p.justLanded = false;
+    p.prevJump = false; p.squash = 0; p.supportId = null; p.facing = 1;
+    p.prevX = p.x; p.prevY = p.y; p.dx = 0; p.jumpTick = -100;
   }
+  updateCamera();
 }
 resetRound();
 
-// -------------------------------------------------------------- physics ---
-function solidAt(px, py, pw, ph, excludeGateOpen) {
-  // Returns the platform the box is standing on / colliding with, if any.
-  for (const pl of PLATFORMS) {
-    if (px + pw > pl.x && px < pl.x + pl.w && py + ph > pl.y && py < pl.y + pl.h) return pl;
+// -------------------------------------------------------------- camera ----
+// The screen is a wall: window = 960px wide, centered on the midpoint
+// between the leftmost and rightmost player. Everyone is clamped inside.
+function updateCamera() {
+  if (players.size === 0) { camera = { left: 0, center: CAM_W / 2 }; return; }
+  let minX = Infinity, maxX = -Infinity;
+  for (const p of players.values()) {
+    minX = Math.min(minX, p.x);
+    maxX = Math.max(maxX, p.x + PLAYER_W);
   }
-  if (!GATE.open && !excludeGateOpen) {
-    if (px + PLAYER_W > GATE.x && px < GATE.x + GATE.w && py + PLAYER_H > GATE.y && py < GATE.y + GATE.h) {
-      return { x: GATE.x, y: GATE.y, w: GATE.w, h: GATE.h, isGate: true };
-    }
-  }
-  return null;
+  const center = (minX + maxX) / 2;
+  const left = Math.max(0, Math.min(WORLD_W - CAM_W, center - CAM_W / 2));
+  camera = { left, center };
 }
 
+function readyCounts() {
+  let ready = 0;
+  for (const p of players.values()) if (p.ready) ready += 1;
+  return { ready, total: players.size };
+}
+
+function checkStart() {
+  if (phase !== 'lobby' || players.size === 0) return;
+  const { ready, total } = readyCounts();
+  if (ready === total) {
+    phase = 'playing';
+    resetRound();
+    broadcast({ type: 'chat', playerId: 'server', name: '서버', text: `모두 준비완료! (${ready}/${total}) 시작합니다!`, tick });
+  }
+}
+
+// -------------------------------------------------------------- physics ---
 function stepPlayer(p) {
+  // Frozen unless the round is playing AND this player is ready.
+  if (phase !== 'playing' || !p.ready) {
+    p.pending = { move: 'none', jump: false };
+    return;
+  }
   const act = p.pending;
   p.pending = { move: 'none', jump: false }; // each action is used for one tick only
 
-  if (act.move === 'left') p.vx = -SPEED;
-  else if (act.move === 'right') p.vx = SPEED;
-  else p.vx *= 0.7;
+  // --- jump input: edge detection + buffer ---
+  const jumpHeld = act.jump === true;
+  const edge = jumpHeld && !p.prevJump;
+  p.prevJump = jumpHeld;
+  if (edge) p.jumpBufferUntil = tick + BUFFER_TICKS;
 
-  if (act.jump && p.onGround) { p.vy = JUMP_VY; p.onGround = false; }
+  // --- horizontal: acceleration / deceleration (Mario feel) ---
+  const accel = p.onGround ? ACCEL_GROUND : ACCEL_AIR;
+  if (act.move === 'left') {
+    p.vx -= (p.vx > 0 ? accel * 1.6 : accel); // turning around is snappier
+    p.facing = -1;
+  } else if (act.move === 'right') {
+    p.vx += (p.vx < 0 ? accel * 1.6 : accel);
+    p.facing = 1;
+  } else {
+    p.vx *= p.onGround ? FRICTION_GROUND : FRICTION_AIR;
+    if (Math.abs(p.vx) < 0.15) p.vx = 0;
+  }
+  p.vx = Math.max(-MAX_SPEED, Math.min(MAX_SPEED, p.vx));
+
+  // --- jump: ground, coyote time, or buffered input; hold = high jump ---
+  const canJump = p.onGround || tick <= p.coyoteUntil;
+  if (jumpHeld && canJump && (edge || tick <= p.jumpBufferUntil || p.justLanded)) {
+    p.vy = JUMP_VY;
+    p.onGround = false;
+    p.coyoteUntil = -1;
+    p.jumpBufferUntil = -1;
+    p.justLanded = false;
+    p.supportId = null; // jumping off a teammate's head
+    p.jumpTick = tick;
+  }
+  p.justLanded = false;
+  // Variable jump height: releasing the button early cuts the rise —
+  // but not during the first ~150ms, so a 1-tick pulse/tap still jumps.
+  if (!jumpHeld && p.vy < JUMP_CUT_VY && tick - p.jumpTick >= JUMP_CUT_GRACE_TICKS) p.vy = JUMP_CUT_VY;
 
   p.vy = Math.min(p.vy + GRAVITY, MAX_FALL);
 
-  // Horizontal move, blocked by the closed gate wall.
+  // --- horizontal move, blocked by the closed gate wall and the camera ---
+  p.prevX = p.x; p.prevY = p.y; p.prevBottom = p.y + PLAYER_H;
+  const wasOnGround = p.onGround;
   let nx = p.x + p.vx;
   nx = Math.max(0, Math.min(WORLD_W - PLAYER_W, nx));
   if (!GATE.open) {
     if (p.vx > 0 && p.x + PLAYER_W <= GATE.x && nx + PLAYER_W > GATE.x && p.y + PLAYER_H > GATE.y) nx = GATE.x - PLAYER_W;
     if (p.vx < 0 && p.x >= GATE.x + GATE.w && nx < GATE.x + GATE.w && p.y + PLAYER_H > GATE.y) nx = GATE.x + GATE.w;
   }
+  // Camera wall: nobody leaves the shared 960px window.
+  nx = Math.max(camera.left, Math.min(camera.left + CAM_W - PLAYER_W, nx));
+  p.dx = nx - p.x;
   p.x = nx;
 
-  // Vertical move + landing.
-  const prevBottom = p.y + PLAYER_H;
+  // --- vertical move + landing (platforms) ---
   p.y += p.vy;
   p.onGround = false;
   if (p.vy >= 0) {
     for (const pl of PLATFORMS) {
-      if (p.x + PLAYER_W > pl.x && p.x < pl.x + pl.w && prevBottom <= pl.y + 1 && p.y + PLAYER_H >= pl.y) {
+      if (p.x + PLAYER_W > pl.x && p.x < pl.x + pl.w && p.prevBottom <= pl.y + 1 && p.y + PLAYER_H >= pl.y) {
+        const impact = p.vy;
         p.y = pl.y - PLAYER_H; p.vy = 0; p.onGround = true;
+        p.justLanded = !wasOnGround;
+        // Landing squash: harder landing = stronger squash (decays in client).
+        p.squash = impact > 10 ? 1 : impact > 6 ? 0.6 : 0.3;
       }
     }
   }
+  p.squash *= 0.65; // decay
+  // Coyote time: walked off an edge (didn't jump) -> short grace window.
+  if (!p.onGround && wasOnGround && p.vy >= 0) p.coyoteUntil = tick + COYOTE_TICKS;
+  if (p.onGround) p.coyoteUntil = tick;
+
   if (p.y > WORLD_H + 80) { // fell into a pit: lose 1 hp, respawn at start
     p.hp -= 1;
     p.x = SPAWN.x + p.slot * 36; p.y = SPAWN.y; p.vx = 0; p.vy = 0;
+    p.supportId = null; p.squash = 0;
     if (p.hp <= 0) { p.hp = 3; p.coins = Math.max(0, p.coins - 2); }
+  }
+}
+
+// --- player stacking: land on a teammate's head, ride them around ---
+function resolveStacking() {
+  const list = [...players.values()];
+  for (const a of list) {
+    if (a.onGround || a.vy < 0) continue; // only falling players land on heads
+    for (const b of list) {
+      if (a === b) continue;
+      const overlap = a.x + PLAYER_W > b.x + 2 && a.x < b.x + PLAYER_W - 2;
+      if (!overlap) continue;
+      if (a.prevBottom <= b.y + 2 && a.y + PLAYER_H >= b.y) {
+        const impact = a.vy;
+        a.y = b.y - PLAYER_H; a.vy = 0; a.onGround = true;
+        a.justLanded = true; a.supportId = b.id;
+        a.squash = impact > 10 ? 1 : impact > 6 ? 0.6 : 0.3;
+      }
+    }
+  }
+}
+
+function carryRiders() {
+  // Bottom first (larger y = lower on screen) so a tower propagates up.
+  const riders = [...players.values()]
+    .filter((p) => p.supportId && players.has(p.supportId))
+    .sort((a, b) => b.y - a.y);
+  for (const a of riders) {
+    const b = players.get(a.supportId);
+    const overlap = a.x + PLAYER_W > b.x && a.x < b.x + PLAYER_W;
+    if (!overlap) { a.supportId = null; a.onGround = false; continue; }
+    a.x = Math.max(camera.left, Math.min(camera.left + CAM_W - PLAYER_W, a.x + b.dx));
+    a.y = b.y - PLAYER_H; // ride the bottom player, even when they jump/fall
+    a.onGround = true;
   }
 }
 
@@ -173,16 +315,19 @@ function stepInteractions() {
         p.vy = -6;
         if (p.hp <= 0) {
           p.hp = 3; p.x = SPAWN.x + p.slot * 36; p.y = SPAWN.y; p.vx = 0; p.vy = 0;
+          p.supportId = null;
           broadcast({ type: 'chat', playerId: 'server', name: '서버', text: `${p.name}이(가) 쓰러져서 시작으로 돌아갔어요.`, tick });
         }
       }
     }
   }
   // Co-op gate: count players standing on the plate.
+  // (Standing on a teammate's head above the plate does NOT count —
+  //  feet must be on the plate itself.)
   let onPlate = 0;
   for (const p of players.values()) {
     const feet = p.y + PLAYER_H;
-    if (p.onGround && Math.abs(feet - 540) < 2 && p.x + PLAYER_W > 980 && p.x < 1080) onPlate += 1;
+    if (p.onGround && !p.supportId && Math.abs(feet - 540) < 2 && p.x + PLAYER_W > 980 && p.x < 1080) onPlate += 1;
   }
   GATE.playersOnGate = onPlate;
   if (!GATE.open && onPlate >= 2) {
@@ -197,21 +342,30 @@ function stepInteractions() {
     }
   }
   if (winners.length > 0 && winAtTick === null) winAtTick = tick;
-  if (winAtTick !== null && tick - winAtTick > 100) { // 5 s after first arrival: new round
+  if (winAtTick !== null && tick - winAtTick > 100) { // 5 s after first arrival: back to lobby
     resetRound();
-    broadcast({ type: 'chat', playerId: 'server', name: '서버', text: '새 라운드가 시작됐어요.', tick });
+    phase = 'lobby';
+    for (const p of players.values()) p.ready = false;
+    broadcast({ type: 'chat', playerId: 'server', name: '서버', text: '라운드 종료! 다음 라운드는 모두 준비완료를 눌러야 시작해요.', tick });
   }
 }
 
 function publicState() {
+  const { ready, total } = readyCounts();
   return {
     type: 'state',
     tick,
+    phase,
+    camera: { left: +camera.left.toFixed(2), center: +camera.center.toFixed(2) },
+    readyCount: ready,
+    readyTotal: total,
     players: [...players.values()].map((p) => ({
       id: p.id, name: p.name, x: +p.x.toFixed(2), y: +p.y.toFixed(2),
       vx: +p.vx.toFixed(2), vy: +p.vy.toFixed(2),
       onGround: p.onGround, hp: p.hp, coins: p.coins,
       color: PLAYER_COLORS[p.name] || '#e67e22',
+      ready: !!p.ready, squash: +p.squash.toFixed(2), facing: p.facing,
+      supportId: p.supportId,
     })),
     platforms: PLATFORMS,
     enemies: enemies.map((e) => ({ id: e.id, x: Math.round(e.x), y: e.y, vx: e.vx, alive: e.alive })),
@@ -229,9 +383,13 @@ function broadcast(msg) {
 
 function gameTick() {
   tick += 1;
+  updateCamera(); // window for THIS tick's movement clamp
   for (const p of players.values()) stepPlayer(p);
+  resolveStacking();
+  carryRiders();
   stepEnemies();
   stepInteractions();
+  updateCamera(); // window for the broadcast state
   broadcast(publicState());
 }
 
@@ -243,7 +401,7 @@ const httpServer = http.createServer((req, res) => {
     return;
   }
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ok: true, game: 'coop-mario', tick, players: players.size, maxPlayers: MAX_PLAYERS, ws: `ws://localhost:${PORT}` }));
+  res.end(JSON.stringify({ ok: true, game: 'coop-mario', tick, phase, players: players.size, maxPlayers: MAX_PLAYERS, ws: `ws://localhost:${PORT}` }));
 });
 
 const wss = new WebSocketServer({ server: httpServer });
@@ -270,15 +428,33 @@ wss.on('connection', (ws) => {
         x: SPAWN.x + slot * 36, y: SPAWN.y, vx: 0, vy: 0,
         onGround: false, hp: 3, coins: 0, invulnUntil: 0,
         pending: { move: 'none', jump: false },
+        ready: false, coyoteUntil: -1, jumpBufferUntil: -1, justLanded: false,
+        prevJump: false, squash: 0, supportId: null, facing: 1,
+        prevX: SPAWN.x + slot * 36, prevY: SPAWN.y, dx: 0, jumpTick: -100,
       });
       ws.send(JSON.stringify({ type: 'joined', playerId, name, tick }));
-      broadcast({ type: 'chat', playerId: 'server', name: '서버', text: `${name}이(가) 들어왔어요. (${players.size}/8)`, tick });
+      broadcast({ type: 'chat', playerId: 'server', name: '서버', text: `${name}이(가) 들어왔어요. (${players.size}/8) — 준비완료를 눌러주세요.`, tick });
       return;
     }
 
     if (!playerId || !players.has(playerId)) return;
     const p = players.get(playerId);
 
+    if (msg.type === 'ready') {
+      if (!p.ready) {
+        p.ready = true;
+        const { ready, total } = readyCounts();
+        broadcast({ type: 'chat', playerId: 'server', name: '서버', text: `${p.name} 준비완료! (${ready}/${total})`, tick });
+        checkStart();
+      }
+      return;
+    }
+    if (msg.type === 'unready') {
+      p.ready = false;
+      const { ready, total } = readyCounts();
+      broadcast({ type: 'chat', playerId: 'server', name: '서버', text: `${p.name} 준비 취소 (${ready}/${total})`, tick });
+      return;
+    }
     if (msg.type === 'action') {
       const move = ['left', 'right', 'none'].includes(msg.move) ? msg.move : 'none';
       p.pending = { move, jump: msg.jump === true };
@@ -289,7 +465,12 @@ wss.on('connection', (ws) => {
       if (text.trim()) broadcast({ type: 'chat', playerId, name: p.name, text, tick });
       return;
     }
-    if (msg.type === 'reset') { resetRound(); broadcast(publicState()); }
+    if (msg.type === 'reset') {
+      resetRound();
+      phase = 'lobby';
+      for (const pl of players.values()) pl.ready = false;
+      broadcast(publicState());
+    }
   });
 
   ws.on('close', () => {
@@ -297,6 +478,12 @@ wss.on('connection', (ws) => {
       const name = players.get(playerId).name;
       players.delete(playerId);
       broadcast({ type: 'chat', playerId: 'server', name: '서버', text: `${name}이(가) 나갔어요.`, tick });
+      // Nobody left: back to the lobby so the next group must ready up.
+      if (players.size === 0) {
+        phase = 'lobby';
+        resetRound();
+      }
+      checkStart();
     }
   });
 });

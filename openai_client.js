@@ -101,6 +101,7 @@ async function main() {
     if (msg.type === 'joined') {
       playerId = msg.playerId;
       console.log(`[openai] joined as ${playerId}`);
+      ws.send(JSON.stringify({ type: 'ready' })); // lobby: ready up so the round can start
       ws.send(JSON.stringify({ type: 'chat', text: '안녕! ChatGPT야, 같이 뛰자!' }));
       return;
     }
@@ -109,6 +110,9 @@ async function main() {
     ticks += 1;
     const me = msg.players.find((p) => p.id === playerId);
     if (!me) return;
+    // After a round ends the server goes back to the lobby — re-ready
+    // automatically so the next round can start.
+    if (msg.phase === 'lobby' && !me.ready) ws.send(JSON.stringify({ type: 'ready' }));
     const now = Date.now();
     // Layer 1 (500 ms): re-plan via OpenAI, async, never blocking.
     if (now - lastPlanAt >= PLAN_INTERVAL_MS && !planInFlight) {

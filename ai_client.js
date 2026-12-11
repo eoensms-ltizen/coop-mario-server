@@ -153,6 +153,12 @@ function groundAhead(state, me, aheadX) {
   );
 }
 
+// Jump latch: this client sends jump as a 1-tick pulse, but the server's
+// variable-jump cut would clip a 1-tick pulse to a ~40px hop. Hold the
+// button for the full rise (~18 ticks) so a bot jump is a full jump,
+// like a human holding space. (openai_client.js shares this function.)
+let jumpLatch = 0;
+
 function executePlan(state, me, plan) {
   const action = { move: plan.move || 'none', jump: false };
 
@@ -168,16 +174,29 @@ function executePlan(state, me, plan) {
   if (me.onGround && enemyNear) action.jump = true;
 
   // Steer toward the plan's target when the plan has one.
+  // NOTE: steer by the player's CENTER (me.x + 14), not the left edge —
+  // the coin jump below also checks the center, and mixing the two
+  // reference points created a dead zone where the bot stopped under a
+  // coin but never jumped for it.
+  const centerX = me.x + 14;
   if (plan.targetX !== undefined && plan.goal !== 'wait') {
-    if (plan.targetX > me.x + 12) action.move = 'right';
-    else if (plan.targetX < me.x - 12) action.move = 'left';
+    if (plan.targetX > centerX + 12) action.move = 'right';
+    else if (plan.targetX < centerX - 12) action.move = 'left';
     else if (plan.goal === 'coin') action.move = 'none';
   }
-  // Jump for a coin floating above me.
+  // Jump for a coin floating above me — but ONLY when (nearly) stopped
+  // directly under it. Jumping at full speed from 30px away sails the bot
+  // ~260px past the coin (full jump airtime ~40 ticks) — straight into
+  // the next pit. The steering above already brakes to a stop under the
+  // coin (move='none' within 12px of targetX); this jump fires from there.
   const coinAbove = state.coins.find(
-    (c) => !c.taken && Math.abs(c.x - (me.x + 14)) < 30 && c.y < me.y - 30,
+    (c) => !c.taken && Math.abs(c.x - (me.x + 14)) < 12 && c.y < me.y - 30,
   );
-  if (coinAbove && me.onGround) action.jump = true;
+  if (coinAbove && me.onGround && Math.abs(me.vx) < 2) action.jump = true;
+
+  // Apply the jump latch (see above).
+  if (action.jump) jumpLatch = 18;
+  else if (jumpLatch > 0) { action.jump = true; jumpLatch -= 1; }
 
   return action;
 }
@@ -199,6 +218,11 @@ class HybridAI {
 
   // Called on every state message (20 Hz). Never awaits the LLM.
   async onState(state, me, send) {
+    // After a round ends the server goes back to the lobby and clears
+    // everyone's ready flag — re-ready automatically so the next round
+    // can start without the bot waiting forever. (Humans press the
+    // button in human_client.html; bots ready themselves.)
+    if (state.phase === 'lobby' && me && !me.ready) send({ type: 'ready' });
     const now = Date.now();
     // --- Layer 1: re-plan at most every 500 ms (async, non-blocking) ---
     if (now - this.lastPlanAt >= PLAN_INTERVAL_MS && !this.planInFlight) {
@@ -238,6 +262,7 @@ async function main() {
     if (msg.type === 'joined') {
       playerId = msg.playerId;
       console.log(`[ai] joined as ${playerId} ("${name}")`);
+      ws.send(JSON.stringify({ type: 'ready' })); // lobby: ready up so the round can start
       ws.send(JSON.stringify({ type: 'chat', text: '안녕! 같이 뛰자!' }));
       return;
     }

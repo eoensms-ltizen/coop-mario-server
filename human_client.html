@@ -19,7 +19,11 @@
 </head>
 <body>
 <h1>협동 마리오 — 사람 플레이어 (상훈)</h1>
-<p>서버: <code>ws://localhost:3001</code> · 방향키 ← → 이동, 스페이스 점프 · 처음 프로토타입과 같은 그래픽으로 그려요.</p>
+<p>서버: <code>ws://localhost:3001</code> · 방향키 ← → 이동, 스페이스 점프(길게 누르면 높이 점프) · 처음 프로토타입과 같은 그래픽으로 그려요.</p>
+<div class="row">
+  <button id="readyBtn" onclick="toggleReady()">준비완료</button>
+  <span id="readyStatus" style="align-self:center">서버에 연결 중…</span>
+</div>
 <canvas id="c" width="960" height="540"></canvas>
 <div id="fps">FPS: —</div>
 <div class="row">
@@ -37,20 +41,42 @@ const fpsEl = document.getElementById('fps');
 const VIEW_W = 960, VIEW_H = 540;
 let state = null, prevState = null, lastStateAt = 0;
 let myId = null;
+let myReady = false;
 let camX = 0;
 let frames = 0, fpsAt = performance.now();
 let elapsed = 0, lastNow = performance.now();
 const walkPhase = {}; // playerId -> phase
+const prevGround = {}; // playerId -> was onGround last frame (landing detection)
+const particles = []; // dust puffs: {x,y,vx,vy,life,maxLife,size}
 
 const ws = new WebSocket('ws://localhost:3001');
 const keys = {};
 function log(m){ const d=document.createElement('div'); d.innerHTML=m; logEl.appendChild(d); while(logEl.children.length>60) logEl.removeChild(logEl.firstChild); logEl.scrollTop=logEl.scrollHeight; }
 function rr(x, y, w, h, r){ ctx.beginPath(); ctx.moveTo(x+r, y); ctx.arcTo(x+w, y, x+w, y+h, r); ctx.arcTo(x+w, y+h, x, y+h, r); ctx.arcTo(x, y+h, x, y, r); ctx.arcTo(x, y, x+w, y, r); ctx.closePath(); }
 ws.onopen = () => { ws.send(JSON.stringify({type:'join', name:'상훈'})); log('서버에 연결됨. 상훈으로 참가 중…'); };
+function toggleReady(){
+  if (ws.readyState !== 1) return;
+  myReady = !myReady;
+  ws.send(JSON.stringify({ type: myReady ? 'ready' : 'unready' }));
+  document.getElementById('readyBtn').textContent = myReady ? '준비 취소' : '준비완료';
+}
+function updateReadyUI(){
+  const el = document.getElementById('readyStatus');
+  if (!state) { el.textContent = '서버에 연결 중…'; return; }
+  if (state.phase === 'lobby') {
+    el.textContent = `⏳ 대기 중 — ${state.readyCount}/${state.readyTotal}명 준비완료 (모두 준비하면 시작!)`;
+  } else {
+    el.textContent = `▶ 플레이 중 — ${state.readyCount}/${state.readyTotal}명 준비완료`;
+  }
+}
 ws.onmessage = (e) => {
   const msg = JSON.parse(e.data);
   if (msg.type === 'joined') { myId = msg.playerId; log('참가 완료: ' + msg.name); }
-  else if (msg.type === 'state') { prevState = state; state = msg; lastStateAt = performance.now(); }
+  else if (msg.type === 'state') {
+    prevState = state; state = msg; lastStateAt = performance.now();
+    updateReadyUI();
+    if (msg.phase === 'playing' && prevState && prevState.phase === 'lobby') myReady = true;
+  }
   else if (msg.type === 'chat') { log('<b>' + msg.name + ':</b> ' + msg.text); }
   else if (msg.type === 'error') { log('오류: ' + msg.message); }
 };
@@ -83,15 +109,30 @@ function drawPlayer(p, isMe){
   // 발을 맞춘다: 충돌 박스 28x36, 스프라이트 34x44, 원점 x=p.x-3, y=p.y-8
   const x = p.x - 3, y = p.y - 8;
   const dt = 1/60;
-  walkPhase[p.id] = (walkPhase[p.id] || 0) + dt * Math.abs(p.vx || 0) * 0.055 * 60 / 60 * 10;
+  walkPhase[p.id] = (walkPhase[p.id] || 0) + dt * Math.abs(p.vx || 0) * 0.55;
   const swing = Math.sin(walkPhase[p.id]) * 9;
+  const airborne = !p.onGround;
+  // 착지 스쿼시: 발을 기준으로 눌렸다 펴진다 (서버가 보낸 squash 0..1)
+  const squash = p.squash || 0;
+  const sx = 1 + 0.18 * squash, sy = 1 - 0.22 * squash;
+  const lean = airborne ? 0 : Math.max(-0.12, Math.min(0.12, (p.vx || 0) * 0.02));
   // 그림자
   ctx.fillStyle = 'rgba(0,0,0,0.2)';
   ctx.beginPath(); ctx.ellipse(x + 17, p.y + 36, 16, 4, 0, 0, 7); ctx.fill();
-  // 다리/신발
+  ctx.save();
+  ctx.translate(x + 17, p.y + 36);
+  ctx.scale(sx, sy);
+  ctx.rotate(lean);
+  ctx.translate(-(x + 17), -(p.y + 36));
+  // 다리/신발: 점프 중에는 다리를 오므리고, 달릴 때는 스윙
   ctx.fillStyle = '#22304d';
-  rr(x + 6 + swing * 0.3, y + 34, 8, 8, 3); ctx.fill();
-  rr(x + 20 - swing * 0.3, y + 34, 8, 8, 3); ctx.fill();
+  if (airborne) {
+    rr(x + 8, y + 30, 8, 8, 3); ctx.fill();
+    rr(x + 18, y + 26, 8, 8, 3); ctx.fill();
+  } else {
+    rr(x + 6 + swing * 0.3, y + 34, 8, 8, 3); ctx.fill();
+    rr(x + 20 - swing * 0.3, y + 34, 8, 8, 3); ctx.fill();
+  }
   // 몸통
   ctx.fillStyle = color;
   rr(x + 4, y + 16, 26, 22, 8); ctx.fill();
@@ -100,10 +141,15 @@ function drawPlayer(p, isMe){
   ctx.fillRect(x + 8, y + 16, 4, 12); ctx.fillRect(x + 22, y + 16, 4, 12);
   ctx.fillStyle = '#ffd43b';
   ctx.beginPath(); ctx.arc(x + 10, y + 20, 2.6, 0, 7); ctx.arc(x + 24, y + 20, 2.6, 0, 7); ctx.fill();
-  // 팔
+  // 팔: 점프 중에는 위로 번쩍, 달릴 때는 스윙
   ctx.strokeStyle = color; ctx.lineWidth = 8; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(x + 6, y + 22); ctx.lineTo(x - 2, y + 28 + swing * 0.2); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(x + 28, y + 22); ctx.lineTo(x + 36, y + 28 - swing * 0.2); ctx.stroke();
+  if (airborne) {
+    ctx.beginPath(); ctx.moveTo(x + 6, y + 22); ctx.lineTo(x - 4, y + 8); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 28, y + 22); ctx.lineTo(x + 38, y + 8); ctx.stroke();
+  } else {
+    ctx.beginPath(); ctx.moveTo(x + 6, y + 22); ctx.lineTo(x - 2, y + 28 + swing * 0.2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 28, y + 22); ctx.lineTo(x + 36, y + 28 - swing * 0.2); ctx.stroke();
+  }
   // 머리 피부
   ctx.fillStyle = '#ffd9b3';
   ctx.beginPath(); ctx.arc(x + 17, y + 12, 14, 0, 7); ctx.fill();
@@ -118,6 +164,7 @@ function drawPlayer(p, isMe){
   ctx.beginPath(); ctx.arc(x + 17, y + 16, 4, 0.2, Math.PI - 0.2); ctx.stroke();
   ctx.fillStyle = 'rgba(255,120,120,0.55)';
   ctx.beginPath(); ctx.arc(x + 7, y + 17, 3, 0, 7); ctx.arc(x + 27, y + 17, 3, 0, 7); ctx.fill();
+  ctx.restore(); // 스쿼시/기울기 변환 끝 (이름표는 변환하지 않음)
   // 이름표 (사람은 ★)
   ctx.font = 'bold 12px sans-serif';
   const label = (isMe ? '★ ' : '') + p.name + ' ♥' + p.hp + ' ●' + p.coins;
@@ -136,10 +183,28 @@ function draw(now){
   if (!state) { ctx.fillStyle='#5db2f0'; ctx.fillRect(0,0,VIEW_W,VIEW_H); ctx.fillStyle='#fff'; ctx.font='20px sans-serif'; ctx.fillText('서버에 연결 중…', 20, 40); return; }
   const t = Math.min(1, (now - lastStateAt) / 50);
   const players = state.players.map(p => lerpPlayer(prevState, p, t));
-  const me = players.find(p => p.id === myId) || players[0];
-  const targetCam = me ? Math.max(0, Math.min(1600 - VIEW_W, me.x + 14 - VIEW_W * 0.42)) : 0;
+  // 카메라: 서버가 계산한 윈도우를 그대로 쓴다 (왼쪽끝/오른쪽끝 플레이어 중앙 기준).
+  const targetCam = state.camera ? state.camera.left : 0;
   camX += (targetCam - camX) * Math.min(1, dt * 4.5);
   const X = x => x - camX;
+
+  // 먼지 파티클: 달릴 때 발밑에서, 착지할 때 한 번에 터진다.
+  for (const p of players) {
+    const wasGround = prevGround[p.id];
+    if (wasGround === false && p.onGround) {
+      for (let i = 0; i < 8; i++) particles.push({ x: p.x + 14 + (Math.random() - 0.5) * 24, y: p.y + 36, vx: (Math.random() - 0.5) * 1.6, vy: -Math.random() * 1.2, life: 0.5, maxLife: 0.5, size: 3 + Math.random() * 3 });
+    }
+    if (p.onGround && Math.abs(p.vx || 0) > 3.5 && Math.random() < 0.35) {
+      particles.push({ x: p.x + 14 - (p.facing || 1) * 12, y: p.y + 34, vx: -(p.facing || 1) * 0.8 + (Math.random() - 0.5), vy: -0.4 - Math.random() * 0.5, life: 0.4, maxLife: 0.4, size: 2.5 + Math.random() * 2.5 });
+    }
+    prevGround[p.id] = p.onGround;
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const pt = particles[i];
+    pt.life -= dt;
+    if (pt.life <= 0) { particles.splice(i, 1); continue; }
+    pt.x += pt.vx; pt.y += pt.vy; pt.size += 0.15;
+  }
 
   // 하늘 그라데이션 (원본)
   const sky = ctx.createLinearGradient(0, 0, 0, VIEW_H);
@@ -154,6 +219,24 @@ function draw(now){
   for (const [cx, cy] of clouds) {
     const x = ((cx - camX * 0.25) % 1700 + 1700) % 1700 - 60;
     ctx.beginPath(); ctx.ellipse(x, cy, 52, 20, 0, 0, 7); ctx.ellipse(x + 30, cy + 4, 38, 16, 0, 0, 7); ctx.ellipse(x - 30, cy + 4, 34, 15, 0, 0, 7); ctx.fill();
+  }
+  // 먼 산, 패럴랙스 0.15
+  ctx.fillStyle = '#6db3e8';
+  const mtn = (mx, mh) => {
+    const x = ((mx - camX * 0.15) % 1700 + 1700) % 1700 - 100;
+    ctx.beginPath(); ctx.moveTo(x - 160, 540); ctx.lineTo(x, 540 - mh); ctx.lineTo(x + 160, 540); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.moveTo(x - 28, 540 - mh + 52); ctx.lineTo(x, 540 - mh); ctx.lineTo(x + 28, 540 - mh + 52); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#6db3e8';
+  };
+  mtn(300, 180); mtn(950, 230); mtn(1500, 170);
+  // 새 3마리 (천천히 날아감)
+  ctx.strokeStyle = 'rgba(40,60,90,0.7)'; ctx.lineWidth = 2;
+  for (let i = 0; i < 3; i++) {
+    const bx = ((i * 420 + elapsed * 12) % 1100) - 60;
+    const by = 70 + i * 34 + Math.sin(elapsed * 2 + i) * 6;
+    const flap = Math.sin(elapsed * 8 + i * 2) * 4;
+    ctx.beginPath(); ctx.moveTo(bx - 8, by); ctx.quadraticCurveTo(bx - 3, by - 5 - flap, bx, by); ctx.quadraticCurveTo(bx + 3, by - 5 - flap, bx + 8, by); ctx.stroke();
   }
   // 언덕, 패럴랙스 0.45
   ctx.fillStyle = '#7ed491';
@@ -173,6 +256,17 @@ function draw(now){
       ctx.fillStyle = '#2f9e44';
       for (let bx = p.x + 8; bx < p.x + p.w; bx += 28) {
         ctx.beginPath(); ctx.moveTo(X(bx), p.y + 20); ctx.lineTo(X(bx) + 7, p.y + 6); ctx.lineTo(X(bx) + 14, p.y + 20); ctx.closePath(); ctx.fill();
+      }
+      // 풀밭 꽃 (위치 고정: 플랫폼 x 기준)
+      const flowerColors = ['#ff6b9d', '#ffd43b', '#fff'];
+      for (let fx = p.x + 40; fx < p.x + p.w - 20; fx += 130) {
+        const fi = Math.floor(fx / 130) % 3;
+        ctx.strokeStyle = '#2f9e44'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(X(fx), p.y); ctx.lineTo(X(fx), p.y - 8); ctx.stroke();
+        ctx.fillStyle = flowerColors[fi];
+        ctx.beginPath(); ctx.arc(X(fx), p.y - 11, 4, 0, 7); ctx.fill();
+        ctx.fillStyle = '#ffd43b';
+        ctx.beginPath(); ctx.arc(X(fx), p.y - 11, 1.8, 0, 7); ctx.fill();
       }
     }
   }
@@ -235,11 +329,27 @@ function draw(now){
   ctx.fillText('골인!', X(state.goal.x) - 8, state.goal.y - 104);
   // 플레이어
   for (const p of players) drawPlayer(p, p.id === myId);
+  // 먼지 파티클
+  for (const pt of particles) {
+    ctx.fillStyle = `rgba(216,203,176,${(pt.life / pt.maxLife) * 0.55})`;
+    ctx.beginPath(); ctx.arc(X(pt.x), pt.y, pt.size, 0, 7); ctx.fill();
+  }
   // 상태 바
   ctx.fillStyle = 'rgba(10,22,45,0.62)';
-  rr(10, 10, 320, 26, 8); ctx.fill();
+  rr(10, 10, 430, 26, 8); ctx.fill();
   ctx.fillStyle = '#fff'; ctx.font = '14px sans-serif';
-  ctx.fillText('게이트: ' + (state.gate.open ? '열림!' : '닫힘 (발판 ' + state.gate.playersOnGate + '/2명)') + ' · 코인 ' + state.coins.filter(c => c.taken).length + '/9', 18, 28);
+  const phaseText = state.phase === 'lobby' ? `대기 중 ${state.readyCount}/${state.readyTotal}명 준비` : '플레이 중';
+  ctx.fillText(phaseText + ' · 게이트: ' + (state.gate.open ? '열림!' : '닫힘 (발판 ' + state.gate.playersOnGate + '/2명)') + ' · 코인 ' + state.coins.filter(c => c.taken).length + '/9', 18, 28);
+  // 로비 오버레이: 아직 시작 전이면 화면을 살짝 가리고 안내
+  if (state.phase === 'lobby') {
+    ctx.fillStyle = 'rgba(10,20,40,0.45)';
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 26px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('모두 준비완료를 누르면 시작합니다', VIEW_W / 2, VIEW_H / 2 - 10);
+    ctx.font = '16px sans-serif';
+    ctx.fillText(`${state.readyCount}/${state.readyTotal}명 준비완료`, VIEW_W / 2, VIEW_H / 2 + 22);
+    ctx.textAlign = 'left';
+  }
 }
 requestAnimationFrame(draw);
 </script>

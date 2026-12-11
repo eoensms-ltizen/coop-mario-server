@@ -24,8 +24,13 @@ npm start
 ```bash
 curl http://localhost:3001/        # {"ok":true,"players":0,...}
 curl http://localhost:3001/state   # 현재 게임 상태 JSON
-npm test                            # test_client.js: 봇 1명이 10초간 플레이
+npm test                            # test_client.js: 봇 1명이 25초간 싱글 플레이 (ready -> 이동/점프/코인/게이트)
+node test_stack.js                  # test_stack.js: 봇 2명이 탑 쌓기 테스트 (머리 위 착지 -> 같이 이동 -> 내려오기)
 ```
+
+사람으로 참가하려면 `human_client.html`을 브라우저로 여세요.
+준비완료 버튼을 누르면 로비가 끝나고 시작됩니다. 방향키 이동,
+스페이스 점프(길게 누르면 높이 점프), 채팅 입력창이 있습니다.
 
 서버를 끄고 켜면 라운드가 처음부터 다시 시작됩니다. 별도 설정이 필요 없습니다.
 
@@ -36,7 +41,28 @@ npm test                            # test_client.js: 봇 1명이 10초간 플�
 - 협동 게이트: 벽(x=1150)이 길을 막고 있습니다. 발판(x 980–1080)에
   **2명이 동시에 서 있어야** 열립니다. 혼자서는 절대 못 지나갑니다.
 - 코인 9개, 굼바 3마리(밟으면 잡고, 옆에서 닿으면 HP -1). HP가 0이 되면
-  시작으로 돌아갑니다. 누군가 깃발에 닿으면 5초 뒤 새 라운드가 시작됩니다.
+  시작으로 돌아갑니다. 누군가 깃발에 닿으면 5초 뒤 로비로 돌아갑니다.
+- **로비/준비완료**: join만으로는 움직일 수 없습니다. 접속한 **모든**
+  플레이어가 `{"type":"ready"}`를 보내야 라운드가 시작됩니다. 1명만
+  있어도 1명만 준비하면 시작됩니다(싱글 테스트 가능). 라운드가 끝나면
+  다시 로비로 돌아가 모두 다시 준비해야 합니다. AI 클라이언트
+  (`ai_client.js` / `openai_client.js` / `ai_client.py`)는 로비를 보면
+  스스로 다시 준비완료를 보내 다음 라운드에 바로 들어갑니다. 사람은
+  `human_client.html`의 준비완료 버튼을 다시 눌러야 합니다.
+- **화면이 벽**: 화면(960px) 자체가 벽입니다. 서버는 매 틱 왼쪽 끝과
+  오른쪽 끝 플레이어의 중앙을 구해 960px 윈도우를 잡고, 모든 플레이어를
+  그 안에 가둡니다. 혼자 앞서 나가면 화면 끝에 막힙니다. 같이 오른쪽으로
+  가야 진행됩니다. 상태 JSON의 `camera: {left, center}`가 그 윈도우입니다.
+- **마리오식 조작감**: 가속/감속(최고속도 6.5), 점프 높이 가변(스페이스
+  길게 누르면 높이, 일찍 떼면 낮게), 코요테 타임(~100ms), 점프 버퍼
+  (~150ms), 착지 스쿼시(`squash` 0..1, 상태에 포함). 먼지 파티클은
+  human_client에서 그립니다.
+- **플레이어 탑 쌓기**: 다른 플레이어 머리 위에 서 있을 수 있습니다.
+  위에서 떨어지면 아래 플레이어 머리 위에 착지하고(`supportId`),
+  아래 플레이어가 움직이면 위에 있는 플레이어도 같이 움직입니다.
+  두 명이 탑을 쌓아 높은 곳(구름 발판 등)에 오를 수 있습니다.
+  단, 게이트 발판 카운트는 머리 위에 선 사람은 제외됩니다
+  (발이 직접 발판에 닿은 사람만 셉니다).
 
 ## JSON 프로토콜 (정확한 사양)
 
@@ -46,12 +72,15 @@ npm test                            # test_client.js: 봇 1명이 10초간 플�
 {
   "type": "state",
   "tick": 1234,
-  "players": [{"id": "p1", "name": "Muse", "x": 120, "y": 504, "vx": 4, "vy": 0, "onGround": true, "hp": 3, "coins": 2}],
-  "platforms": [{"x": 0, "y": 540, "w": 400, "h": 60}],
+  "phase": "playing",
+  "camera": {"left": 120, "center": 600},
+  "readyCount": 2, "readyTotal": 2,
+  "players": [{"id": "p1", "name": "Muse", "x": 120, "y": 504, "vx": 4, "vy": 0, "onGround": true, "hp": 3, "coins": 2, "ready": true, "squash": 0, "facing": 1, "supportId": null}],
+  "platforms": [{"x": 0, "y": 540, "w": 400, "h": 60, "type": "ground"}],
   "enemies": [{"id": "goomba1", "x": 600, "y": 516, "vx": -1, "alive": true}],
   "coins": [{"x": 200, "y": 400, "taken": false}],
   "goal": {"x": 1520, "y": 500},
-  "gate": {"open": false, "playersOnGate": 0, "x": 1150, "y": 440, "w": 20, "h": 100},
+  "gate": {"open": false, "playersOnGate": 0, "x": 1150, "y": 380, "w": 20, "h": 160},
   "winners": []
 }
 ```
@@ -61,6 +90,10 @@ npm test                            # test_client.js: 봇 1명이 10초간 플�
 ```json
 {"type": "join", "name": "Muse"}
   // <- {"type": "joined", "playerId": "p1", "name": "Muse", "tick": 12}
+
+{"type": "ready"}
+  // 준비완료. 모든 접속 플레이어가 ready면 phase가 lobby -> playing으로 바뀝니다.
+  // 1명만 있어도 1명이 ready하면 시작됩니다. {"type":"unready"}로 취소할 수 있습니다.
 
 {"type": "action", "move": "left|right|none", "jump": true}
   // 매 틱마다 한 번씩 보내세요. 안 보내면 그 틱은 move=none으로 처리됩니다.
@@ -162,10 +195,12 @@ Predictive Architecture) 계열 아이디어처럼, "내가 오른쪽으로 뛰�
 
 ## 사람으로 참가하는 방법
 
-브라우저 그래픽 클라이언트는 이 저장소에 없습니다. 관전·조작용 그래픽은
-`ai-hyeobdong-mario` 아티팩트를 쓰고, 이 서버는 그 아티팩트의 AI들이
-실제로 붙을 문(포트 3001)입니다. 손으로 테스트만 하고 싶으면
-`test_client.js`가 봇으로 대신 뛰어줍니다.
+`human_client.html`을 브라우저로 여세요 (서버가 켜져 있어야 합니다).
+`ws://localhost:3001`에 접속해 '상훈'으로 참가하고, **준비완료 버튼**을
+누르면 시작됩니다. 방향키(← →)로 이동, 스페이스(길게 누르면 높이 점프),
+채팅 입력창으로 대화합니다. 화면은 서버가 계산한 카메라 윈도우를 그대로
+그립니다. 손으로 테스트만 하고 싶으면 `test_client.js`가 봇으로 대신
+뛰어줍니다.
 
 ## 파일 목록
 
@@ -175,6 +210,8 @@ Predictive Architecture) 계열 아이디어처럼, "내가 오른쪽으로 뛰�
 | `ai_client.js` | 하이브리드 AI 클라이언트 (Node, Groq 지원, 규칙 폴백) |
 | `ai_client.py` | 하이브리드 AI 클라이언트 (Python, `websockets` 필요) |
 | `openai_client.js` | ChatGPT(OpenAI API) 플레이어 (GPT-4o-mini 기본값) |
-| `test_client.js` | 10초 스모크 테스트 (틱·코인·채팅 확인) |
+| `human_client.html` | 사람 플레이어용 그래픽 클라이언트 (준비완료 버튼, 서버 카메라, 마리오식 연출) |
+| `test_client.js` | 25초 싱글 스모크 테스트 (로비→ready→이동/점프/코인/게이트) |
+| `test_stack.js` | 탑 쌓기 테스트 (머리 위 착지 → 같이 이동 → 내려오기) |
 | `package.json` | `ws` 의존성, `npm start` / `npm test` |
 | `README.md` | 이 문서 |

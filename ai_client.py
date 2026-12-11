@@ -112,6 +112,12 @@ def _ground_ahead(state, me, ahead_x):
                for pl in state["platforms"])
 
 
+# Jump latch: this client sends jump as a 1-tick pulse, but the server's
+# variable-jump cut would clip it to a ~40px hop. Hold the button for the
+# full rise (~18 ticks) so a bot jump is a full jump. (Mirrors ai_client.js.)
+_jump_latch = [0]
+
+
 def execute_plan(state, me, plan):
     action = {"move": plan.get("move", "none"), "jump": False}
     probe_x = me["x"] - 10 if action["move"] == "left" else me["x"] + 34
@@ -121,17 +127,26 @@ def execute_plan(state, me, plan):
                      for e in state["enemies"])
     if me["onGround"] and enemy_near:
         action["jump"] = True
+    # Steer by the player's CENTER (same reference as the coin jump below).
+    center_x = me["x"] + 14
     if plan.get("targetX") is not None and plan.get("goal") != "wait":
-        if plan["targetX"] > me["x"] + 12:
+        if plan["targetX"] > center_x + 12:
             action["move"] = "right"
-        elif plan["targetX"] < me["x"] - 12:
+        elif plan["targetX"] < center_x - 12:
             action["move"] = "left"
         elif plan.get("goal") == "coin":
             action["move"] = "none"
+    # Jump for a coin above only when (nearly) stopped directly under it;
+    # jumping at full speed from 30px away sails ~260px past the coin.
     coin_above = next((c for c in state["coins"] if not c["taken"]
-                       and abs(c["x"] - (me["x"] + 14)) < 30 and c["y"] < me["y"] - 30), None)
-    if coin_above and me["onGround"]:
+                       and abs(c["x"] - (me["x"] + 14)) < 12 and c["y"] < me["y"] - 30), None)
+    if coin_above and me["onGround"] and abs(me["vx"]) < 2:
         action["jump"] = True
+    if action["jump"]:
+        _jump_latch[0] = 18
+    elif _jump_latch[0] > 0:
+        action["jump"] = True
+        _jump_latch[0] -= 1
     return action
 
 
@@ -143,6 +158,10 @@ class HybridAI:
         self.last_chat_at = 0.0
 
     async def on_state(self, state, me, ws):
+        # After a round ends the server goes back to the lobby — re-ready
+        # automatically so the next round can start.
+        if state.get("phase") == "lobby" and me and not me.get("ready"):
+            await ws.send(json.dumps({"type": "ready"}))
         now = time.time()
         if now - self.last_plan_at >= PLAN_INTERVAL and (self.plan_task is None or self.plan_task.done()):
             self.last_plan_at = now
@@ -171,6 +190,7 @@ async def main():
             msg = json.loads(raw)
             if msg["type"] == "joined":
                 player_id = msg["playerId"]
+                await ws.send(json.dumps({"type": "ready"}))  # lobby: ready up so the round can start
                 await ws.send(json.dumps({"type": "chat", "text": "안녕! 같이 뛰자!"}))
             elif msg["type"] == "chat":
                 print(f"[chat] {msg['name']}: {msg['text']}")
